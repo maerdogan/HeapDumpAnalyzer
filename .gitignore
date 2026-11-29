@@ -1,0 +1,4 @@
+target/
+# heap dumps hold passwords, tokens and customer data: never commit them
+*.hprof
+*.hprof.part
