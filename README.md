@@ -36,6 +36,7 @@ java -cp heap/target/test fixture.HprofWriter /data/tmp/test.hprof 20
 ```
 
 ## Derleme
+- Hazır WAR: `release/heap-analyzer.war` (Tomcat 10.1+, JDK 17+).
 ```bash
 heap/build.sh
 ```
