@@ -45,17 +45,30 @@ heap/build.sh
 - **Instance:** `heap-analyzer`, port 8093: `/data/tomcats/tc-server-10.1.61/instances/heap-analyzer`
 - **Ayarlar** (`bin/setenv.sh`):
   - `HEAP_ANALYZER_INBOX`: `.hprof` dosyalarının konduğu klasör. Bu instance'ta Tomcat kurulumunun iki üst klasöründe `dumps`: `"$(cd "$CATALINA_HOME/../.." && pwd)/dumps"`. Verilmezse JVM'in çalıştığı klasörde `dumps` açılır (`rwxr-x---`).
-  - `HEAP_ANALYZER_ROOTS`: "Sunucuda bul" menüsünün açabildiği klasörler, `:` ile ayrılır (varsayılan gelen kutusu). root'a ait klasörler ve altları açılmaz.
+  - `HEAP_ANALYZER_ROOTS`: "Sunucudan Al" sekmesinin açabildiği klasörler, `:` ile ayrılır (varsayılan gelen kutusu). root'a ait klasörler ve altları açılmaz.
   - `HEAP_ANALYZER_DUMP_DAYS`: gelen kutusundaki dump ve yarım yüklemelerin silinmeden önce kaldığı gün (varsayılan 7, 0 silmez).
   - `HEAP_ANALYZER_RESULT_DAYS`: analiz sonuçlarının saklandığı gün (varsayılan 30, 0 silmez).
   - `HEAP_ANALYZER_DATA`: analiz sonuçları (varsayılan `$CATALINA_BASE/data/heap-analyzer`).
   - `HEAP_ANALYZER_XMX`: analiz JVM'inin heap'i (varsayılan `2g`).
   - `HEAP_ANALYZER_THREADS`: paralel okuyucu sayısı (varsayılan en fazla 8).
 
+## Arayüz
+- **Menü:** Dump'lar, Analizler, Uygulama Ayarları.
+- **Dump'lar:** gelen kutusundaki dump'lar (alt klasörler dahil, `test-dumps/abc.hprof` gibi) ve "Dump ekle" sekmeleri.
+- **Analiz:**
+  - Her sahip kartında tek satır veri akışı (tablo · işlem · kayıt · bellek · DB gidişi).
+  - Açılıp kapanan bölümler: Ne oluyor?, Veri akışı, Bellekteki veri, Veri kaynakları, Bellek nasıl bağlı? (thread → çağrı → yapı ağacı), Teknik ayrıntı, Thread stack.
+  - Hibernate eşleme SQL'i yalnızca tablo/komut bulmak için kullanılır; çalışan sorgu sayılmaz.
+
 ## Dump koyma
-- **Yükle** menüsü: tarayıcıdan 32 MB'lık parçalarla, kaldığı yerden devam ederek gelen kutusuna (`<ad>.<boyut>.upload` → `<ad>.hprof`).
-- **Sunucuda bul** menüsü: `HEAP_ANALYZER_ROOTS` altındaki bir .hprof'u yerinde analiz eder.
-- scp:
+- **1 Sunucudan Al:** `HEAP_ANALYZER_ROOTS` altındaki bir .hprof'u yerinde analiz eder.
+- **2 Başka Sunucudan Al:**
+  - Sunucu, port, kullanıcı, şifre ve uzak yol ile `ssh`/`scp` (sistem OpenSSH) üzerinden gelen kutusuna çeker.
+  - Şifre saklanmaz; `SSH_ASKPASS` ile yalnızca aktarım sırasında kullanılır. Host anahtarı ilk bağlantıda `known_hosts`'a (veri klasöründe) eklenir.
+  - Kaydedilecek adda `/` varsa gelen kutusunun altında klasör açılır (en çok 4 seviye, `rwxr-x---`); `..` ve gizli klasörler temizlenir.
+  - Dosya önce gizli `.part` olarak iner, hprof başlığı kontrol edilir, sonra yerine taşınır. İsteğe bağlı olarak analiz otomatik başlar.
+- **3 Lokalden Yükle:** tarayıcıdan 32 MB'lık parçalarla, kaldığı yerden devam ederek (`<ad>.<boyut>.upload` → `<ad>.hprof`).
+- Elle scp:
 ```bash
 scp dump.hprof sunucu:/data/tomcats/tc-server-10.1.61/dumps/dump.hprof.part
 ```
@@ -72,5 +85,5 @@ java -Xmx2g -cp heap/target/classes io.heapanalyzer.Main dump.hprof cikti/ --mas
 - JDK 17+ HotSpot, sıkıştırılmamış `.hprof`.
 - Tutulan bellek tahminidir (4 seviye örnekleme); tam retained size değildir.
 - Bir nesneye birden çok yerden erişiliyorsa ilk bulunan sahip gösterilir.
-- Temizlik günde bir çalışır: gelen kutusundaki dump'lar geldikleri günden 7 gün sonra, analizler 30 gün sonra silinir. Okunmakta olan dump ertesi güne kalır; gelen kutusu dışındaki dosyalara dokunulmaz.
+- Temizlik günde bir çalışır: gelen kutusundaki dump'lar geldikleri günden 7 gün sonra, analizler 30 gün sonra silinir. Alt klasörlerdeki dump'lar da silinir, boşalan klasör kaldırılır. Okunmakta olan dump ertesi güne kalır; gelen kutusu dışındaki dosyalara dokunulmaz.
 - Kimlik doğrulama yok; instance'a yalnızca güvenilen ağdan erişilmeli.

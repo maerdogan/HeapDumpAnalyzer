@@ -121,6 +121,11 @@ final class Uploads {
         }
     }
 
+    /** null for an uncompressed hprof file, otherwise why it cannot be analysed. */
+    static String header(Path p) throws IOException {
+        try (FileChannel ch = FileChannel.open(p, StandardOpenOption.READ)) { return ch.size() < 18 ? "Dosya hprof olamayacak kadar küçük." : header(ch); }
+    }
+
     /** null for an uncompressed hprof, otherwise why the file cannot be analysed. */
     private static String header(FileChannel ch) throws IOException {
         ByteBuffer b = ByteBuffer.allocate(18);

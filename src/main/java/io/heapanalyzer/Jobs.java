@@ -44,7 +44,7 @@ final class Jobs {
     /** Creates the inbox, readable only by this user and its group, when it is not there yet. */
     static void prepare() {
         Path in = inbox();
-        if (Files.isDirectory(in)) return;
+        if (Files.isDirectory(in)) { Remote.clean(); return; }
         try {
             Files.createDirectories(in.getParent());
             try {
@@ -136,30 +136,53 @@ final class Jobs {
 
     record Dump(String name, long size, long modified, long arrived, boolean settling) {}
 
-    /** The .hprof files in the inbox. A file changed in the last 15 seconds may still be copying. */
+    /** Subfolders of the inbox a dump may sit in, below the inbox itself. */
+    static final int INBOX_DEPTH = 4;
+
+    /**
+     * The .hprof files in the inbox and its subfolders, named by their path below the inbox (test/abc.hprof). Hidden files and folders
+     * and links are left out. A file changed in the last 15 seconds may still be copying.
+     */
     static List<Dump> dumps() throws IOException {
         Path in = inbox();
         List<Dump> out = new ArrayList<>();
         if (!Files.isDirectory(in)) return out;
         long now = System.currentTimeMillis();
-        try (Stream<Path> s = Files.list(in)) {
+        try (Stream<Path> s = Files.walk(in, INBOX_DEPTH + 1)) {
             for (Path p : (Iterable<Path>) s::iterator) {
-                String n = p.getFileName().toString();
-                if (!n.toLowerCase(Locale.ROOT).endsWith(".hprof") || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) continue;
+                String n = in.relativize(p).toString().replace('\\', '/');
+                if (!n.toLowerCase(Locale.ROOT).endsWith(".hprof") || n.startsWith(".") || n.contains("/.") || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) continue;
                 long m = Files.getLastModifiedTime(p).toMillis();
                 out.add(new Dump(n, Files.size(p), m, arrived(p), now - m < 15_000));
             }
+        } catch (UncheckedIOException e) {
+            // a folder went away while it was listed: show what was found
         }
         out.sort(Comparator.comparingLong(Dump::modified).reversed());
         return out;
     }
 
-    /** The inbox file of this name; null for anything else, such as a path that leads out of the inbox. */
+    /** The inbox file of this name (a path below the inbox, such as test/abc.hprof); null for anything else, such as a path that leads out of it. */
     static Path dump(String name) {
-        if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\") || name.startsWith(".")) return null;
-        Path in = inbox().toAbsolutePath().normalize(), p = in.resolve(name).normalize();
-        if (!p.getParent().equals(in) || !name.toLowerCase(Locale.ROOT).endsWith(".hprof") || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) return null;
+        Path p = below(name);
+        if (p == null || !name.toLowerCase(Locale.ROOT).endsWith(".hprof") || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) return null;
+        try {
+            // no link on the way may lead out of the inbox
+            if (!p.getParent().toRealPath().startsWith(inbox().toRealPath())) return null;
+        } catch (IOException e) {
+            return null;
+        }
         return p;
+    }
+
+    /** The path below the inbox a relative name stands for: plain segments only, no hidden ones, at most INBOX_DEPTH folders. */
+    static Path below(String name) {
+        if (name == null || name.isEmpty() || name.contains("\\") || name.startsWith("/")) return null;
+        String[] seg = name.split("/", -1);
+        if (seg.length > INBOX_DEPTH + 1) return null;
+        for (String x : seg) if (x.isEmpty() || x.startsWith(".") || !x.matches("[A-Za-z0-9._-]+")) return null;
+        Path in = inbox(), p = in.resolve(name).normalize();
+        return p.startsWith(in) && !p.equals(in) ? p : null;
     }
 
     /** Deletes an inbox dump unless an analysis is reading it; false when it is in use. */
@@ -167,6 +190,12 @@ final class Jobs {
         for (String id : new ArrayList<>(RUNNING.keySet())) if (usedBy(id, dump)) return false;
         for (String id : new ArrayList<>(QUEUED)) if (usedBy(id, dump)) return false;
         Files.deleteIfExists(dump);
+        // a subfolder left empty goes too
+        Path in = inbox();
+        for (Path d = dump.getParent(); d != null && !d.equals(in) && d.startsWith(in); d = d.getParent()) {
+            try (Stream<Path> s = Files.list(d)) { if (s.findAny().isPresent()) break; }
+            Files.deleteIfExists(d);
+        }
         return true;
     }
 
@@ -376,5 +405,6 @@ final class Jobs {
         for (String id : new ArrayList<>(RUNNING.keySet())) stop(id);
         QUEUE.shutdownNow();
         CLEANER.shutdownNow();
+        Remote.shutdown();
     }
 }

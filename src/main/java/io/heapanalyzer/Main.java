@@ -20,7 +20,7 @@ public final class Main {
         if (args.length < 2) { System.err.println("usage: Main dump.hprof outDir [--mask] [--threads N] [--passes N]"); System.exit(2); }
         Path hprof = Path.of(args[0]), out = Path.of(args[1]);
         boolean mask = false;
-        int threads = Math.min(8, Runtime.getRuntime().availableProcessors()), passes = 10;
+        int threads = Math.min(8, Runtime.getRuntime().availableProcessors()), passes = 24;
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--mask" -> mask = true;

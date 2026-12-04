@@ -20,6 +20,7 @@ final class Analysis {
     static final long BIG = 1L << 20;
     static final int MIN_TOP = 10, TOP_CLASSES = 5, MAX_CHAIN = 32;
     static final double MIN_SHARE = 0.005;
+    static final int SAMPLE_PASSES = 10;
 
     final Engine e;
     final boolean mask;
@@ -52,6 +53,8 @@ final class Analysis {
     }
 
     final Map<Long, Target> targets = new LinkedHashMap<>();
+    /** The passes stopped because the open chains together held too little to read the file again. */
+    boolean small;
     final Map<Long, Integer> samplesOf = new HashMap<>();
     Estimator est;
     Explorer ex;
@@ -73,10 +76,11 @@ final class Analysis {
         for (int p = 0; p < maxPasses; p++) {
             LongMap.Set heads = new LongMap.Set();
             LongMap<Integer> links = new LongMap<>();
-            boolean important = false;
+            double open = 0;
             for (Target t : targets.values()) {
                 if (t.done || resolve(t)) continue;
-                important |= value(t) >= e.heapBytes * MIN_SHARE;
+                // after SAMPLE_PASSES, a sample of a class no longer earns a pass of its own: only the largest objects do
+                if (!t.sample || p < SAMPLE_PASSES) open += value(t);
                 if (t.linkClass != 0) {
                     ClassInfo ci = e.classes.get(t.linkClass);
                     int idx = ci == null ? -1 : ci.field(t.linkField, null);
@@ -94,12 +98,20 @@ final class Analysis {
             colls.forEach(id -> { if (!collSize.containsKey(id)) fetch.add(id); });
             System.out.printf("pass %d: %d chains open, %d linked structures, %d objects to read (%d for estimates, %d for threads)%n",
                     e.passes + 1, heads.size(), links.size(), fetch.size(), fromEst, fetch.size() - fromEst);
-            // chains of objects that hold almost nothing ride along with other work, but get no pass of their own
-            if (!important && fetch.isEmpty()) break;
+            // chains that together hold almost nothing ride along with other work, but get no pass of their own
+            if (open < e.heapBytes * MIN_SHARE && fetch.isEmpty()) { small = true; break; }
             long budget = Runtime.getRuntime().maxMemory() / 96;
             LongMap<Long> tc = new LongMap<>();
-            for (Target t : targets.values()) if (!t.done && heads.contains(t.head)) tc.put(t.head, t.headClass());
+            LongMap<LongMap.Set> avoid = new LongMap<>();
+            for (Target t : targets.values()) {
+                if (t.done || !heads.contains(t.head)) continue;
+                tc.put(t.head, t.headClass());
+                LongMap.Set on = avoid.get(t.head);
+                if (on == null) avoid.put(t.head, on = new LongMap.Set());
+                t.path.forEach(on::add);
+            }
             e.targetClass = tc;
+            e.avoid = avoid;
             Engine.PassResult r = e.pass(heads, fetch, links, budget, heads.isEmpty() && links.size() == 0 ? "İş, thread ve SQL bilgisi" : "Belleği tutan zincirler");
             for (Target t : targets.values()) {
                 if (t.done || t.linkClass == 0) continue;
@@ -114,15 +126,17 @@ final class Analysis {
                 l.classKey = par.classId();
                 l.via = par.field() != null ? par.field() : "[" + par.index() + "]";
                 t.links.add(l);
-                if (!t.path.add(par.id())) { t.done = true; t.holder = "cycle"; t.end = "Zincir kendine döndü."; continue; }
+                if (!t.path.add(par.id())) { t.done = true; t.holder = "cycle"; t.end = "Bu nesneye yalnızca zincirdeki nesneler referans veriyor: köke bağlı olmayan bir döngü (GC bekliyor olabilir)."; continue; }
                 t.head = par.id();
                 if (t.links.size() >= MAX_CHAIN) { t.done = true; t.holder = "long"; t.end = "Zincir " + MAX_CHAIN + " halkadan uzun (bağlı liste gibi bir yapı)."; continue; }
-                // two steps in a row from an object to one of its own class: a linked list, a queue, a chain of nodes
+                // two steps in a row through the same field to an object of its own class: a linked list, a queue, a chain of nodes.
+                // A hash map bucket is not one: it is a few nodes long and its first node sits in the map's table.
                 int n = t.links.size();
                 if (!t.jumped && n >= 2 && par.field() != null) {
                     Link a = t.links.get(n - 1), b = t.links.get(n - 2);
                     long before = n >= 3 ? t.links.get(n - 3).classKey : t.classKey;
-                    if (a.classKey == b.classKey && b.classKey == before) { t.linkClass = a.classKey; t.linkField = a.via; }
+                    boolean bucket = "next".equals(a.via) && Engine.hashNode(e.name(a.classKey));
+                    if (a.classKey == b.classKey && b.classKey == before && a.via.equals(b.via) && !bucket) { t.linkClass = a.classKey; t.linkField = a.via; }
                 }
             }
             est.apply(r.objs);
@@ -131,7 +145,10 @@ final class Analysis {
             for (Target t : targets.values())
                 for (Link l : t.links) if (l.id != 0 && isCollection(l.classKey) && !collSize.containsKey(l.id)) wantColl.add(l.id);
         }
-        for (Target t : targets.values()) if (!t.done && !resolve(t)) { t.done = true; t.holder = "unresolved"; t.end = "Geçiş sınırına ulaşıldı, köke varılamadı."; }
+        String why = small ? "Zincir yarıda bırakıldı: açık kalan zincirler ya sınıf örneği ya da birlikte heap'in %" + String.format(Locale.ROOT, "%.1f", MIN_SHARE * 100).replace('.', ',')
+                + "'inden azını tutuyor, dosyayı yeniden okumaya değmedi."
+                : "Geçiş sınırına (" + maxPasses + ") ulaşıldı, köke varılamadı. Daha uzun zincirler için --passes artırılabilir.";
+        for (Target t : targets.values()) if (!t.done && !resolve(t)) { t.done = true; t.holder = "unresolved"; t.end = why; }
         est.finish();
         return report(false);
     }
@@ -172,7 +189,8 @@ final class Analysis {
         String field = t.linkField;
         long cls = t.linkClass;
         t.linkClass = 0; t.linkField = null; t.jumped = true;
-        if (linked == null) { t.done = true; t.holder = "long"; t.end = "Bağlı yapı (" + e.name(cls) + "." + field + ") bellek sınırına sığmayacak kadar büyük; köke ulaşılamadı."; return; }
+        // too many links of this class to keep in memory: the chain goes on one step per pass instead
+        if (linked == null) return;
         long h = t.head;
         long hops = 0;
         while (true) {
@@ -788,7 +806,8 @@ final class Analysis {
             }
             for (Map<String, Object> it : shapes.values()) if (its.size() < 8) its.add(it);
             m.put("items", its);
-            m.put("cause", causes.build(k, ts, k.startsWith("thread:") ? ex.facts.get(Integer.parseInt(k.substring(7))) : null));
+            m.put("cause", causes.build(k, ts, k.startsWith("thread:") ? ex.facts.get(Integer.parseInt(k.substring(7))) : null,
+                    k.startsWith("thread:") ? stack(Integer.parseInt(k.substring(7)), 60) : null));
             holders.add(m);
         }
         out.put("holders", holders);
@@ -842,6 +861,19 @@ final class Analysis {
         m.put("root", t.root != null ? t.root : t.end);
         m.put("chain", chain(t));
         m.put("chain_text", chainText(t));
+        // the collection the object sits in, nearest first: how many elements, and of what
+        for (int i = 0; i < t.links.size(); i++) {
+            Link l = t.links.get(i);
+            Long n = l.id == 0 ? null : collSize.get(l.id);
+            if (n == null || !isCollection(l.classKey)) continue;
+            m.put("collection", e.name(l.classKey));
+            m.put("count", n);
+            for (int j = i - 1; j >= -1; j--) {
+                String c = j >= 0 ? e.name(t.links.get(j).classKey) : e.name(t.classKey);
+                if (!Causes.internal(c)) { m.put("element", c); break; }
+            }
+            break;
+        }
         return m;
     }
 }

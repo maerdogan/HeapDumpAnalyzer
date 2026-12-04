@@ -18,9 +18,10 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.regex.Matcher;
 
 /** Pages: dumps (inbox), upload, server files, analyses, help, one analysis; actions start, stop, delete and the chunked upload. */
-@WebServlet(urlPatterns = {"", "/analyze", "/a/*", "/upload/*", "/browse", "/analyses", "/help", "/inbox/delete"})
+@WebServlet(urlPatterns = {"", "/analyze", "/a/*", "/upload/*", "/browse", "/analyses", "/help", "/settings", "/remote/*", "/inbox/delete"})
 public class Web extends HttpServlet {
 
     @WebListener
@@ -43,11 +44,12 @@ public class Web extends HttpServlet {
     private static String icon(String d) {
         return "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"" + d + "\"/></svg>";
     }
-    private static final String I_HOME = "M3 11l9-7 9 7M5 10v10h14V10";
     private static final String I_UPLOAD = "M12 15V4M7 9l5-5 5 5M4 20h16";
     private static final String I_FOLDER = "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
-    private static final String I_LIST = "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01";
-    private static final String I_HELP = "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17h.01";
+    /** The portal's Heap Analyzer icon: a chip. */
+    private static final String I_CHIP = "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4";
+    private static final String I_LIST ="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01";
+    private static final String I_GEAR = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z";
     private static final String I_FILE = "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5";
 
     // ---------------------------------------------------------------- routing
@@ -58,11 +60,13 @@ public class Web extends HttpServlet {
         req.setCharacterEncoding("UTF-8");
         String path = path(req);
         switch (path) {
-            case "", "/" -> { html(res, index(req)); return; }
-            case "/upload" -> { html(res, upload(req)); return; }
-            case "/browse" -> { html(res, browse(req)); return; }
+            case "", "/" -> { html(res, index(req, null, null, null)); return; }
+            // older addresses
+            case "/upload" -> { res.sendRedirect(req.getContextPath() + "/?al=yerel#ekle"); return; }
+            case "/browse" -> { String d = req.getParameter("dir"); res.sendRedirect(req.getContextPath() + "/?al=sunucu" + (d == null ? "" : "&dir=" + url(d)) + "#ekle"); return; }
+            case "/help" -> { res.sendRedirect(req.getContextPath() + "/settings"); return; }
             case "/analyses" -> { html(res, analyses(req)); return; }
-            case "/help" -> { html(res, help(req)); return; }
+            case "/settings" -> { html(res, settings(req)); return; }
             case "/upload/status" -> {
                 try { json(res, 200, Uploads.status(req.getParameter("name"), longParam(req, "size"))); }
                 catch (Uploads.Bad e) { json(res, e.status, Map.of("error", e.getMessage())); }
@@ -129,9 +133,23 @@ public class Web extends HttpServlet {
                 }
                 return;
             }
+            case "/remote/start" -> {
+                try {
+                    Remote.start(req.getParameter("host"), req.getParameter("port"), req.getParameter("user"), req.getParameter("pass"), req.getParameter("path"),
+                            req.getParameter("name"), req.getParameter("start") != null, req.getParameter("mask") != null);
+                    res.sendRedirect(ctx + "/?al=uzak#ekle");
+                } catch (Uploads.Bad e) {
+                    Map<String, String> form = new HashMap<>();
+                    for (String k : new String[]{"host", "port", "user", "path", "name", "start", "mask"}) if (req.getParameter(k) != null) form.put(k, req.getParameter(k));
+                    res.setStatus(e.status);
+                    html(res, index(req, "uzak", e.getMessage(), form));
+                }
+                return;
+            }
+            case "/remote/cancel" -> { Remote.cancel(req.getParameter("id")); res.sendRedirect(ctx + "/?al=uzak#ekle"); return; }
             case "/upload/cancel" -> {
                 Uploads.cancel(req.getParameter("name"), longParam(req, "size"));
-                if (req.getParameter("form") != null) res.sendRedirect(ctx + "/upload");
+                if (req.getParameter("form") != null) res.sendRedirect(ctx + "/?al=yerel#ekle");
                 else json(res, 200, Map.of("ok", true));
                 return;
             }
@@ -193,16 +211,15 @@ public class Web extends HttpServlet {
         String ctx = esc(req.getContextPath());
         int running = Jobs.activeCount();
         StringBuilder nav = new StringBuilder();
-        nav.append(navItem(ctx, "/", I_HOME, "Dump'lar", active, ""));
-        nav.append(navItem(ctx, "/upload", I_UPLOAD, "Yükle", active, ""));
-        nav.append(navItem(ctx, "/browse", I_FOLDER, "Sunucuda bul", active, ""));
+        nav.append(navItem(ctx, "/", I_FILE, "Dump'lar", active, ""));
         nav.append(navItem(ctx, "/analyses", I_LIST, "Analizler", active, running > 0 ? "<span class=\"badge\">" + running + "</span>" : ""));
-        nav.append(navItem(ctx, "/help", I_HELP, "Yardım", active, ""));
+        nav.append(navItem(ctx, "/settings", I_GEAR, "Uygulama Ayarları", active, ""));
         return "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                 + (refresh > 0 ? "<meta http-equiv=\"refresh\" content=\"" + refresh + "\">" : "")
                 + "<title>" + esc(title) + " · Heap Analyzer</title><link rel=\"stylesheet\" href=\"" + ctx + "/static/app.css?v=" + ASSETS + "\">"
-                + "<script src=\"" + ctx + "/static/app.js?v=" + ASSETS + "\" defer></script></head><body data-ctx=\"" + ctx + "\">"
-                + "<header><div class=\"bar\"><a class=\"brand\" href=\"" + ctx + "/\"><span class=\"logo\">H</span>Heap Analyzer</a>"
+                + "<script src=\"" + ctx + "/static/app.js?v=" + ASSETS + "\" defer></script></head><body data-ctx=\"" + ctx + "\"" + (refresh < 0 ? " data-refresh=\"" + -refresh + "\"" : "") + ">"
+                + "<header><div class=\"bar\"><a class=\"brand\" href=\"" + ctx + "/\"><span class=\"logo\">" + icon(I_CHIP) + "</span><span class=\"name\">Heap Analyzer</span></a>"
+                + "<span class=\"htag\">JVM · BELLEK</span>"
                 + "<nav aria-label=\"Ana menü\">" + nav + "</nav></div></header><main>"
                 + body + "</main></body></html>";
     }
@@ -217,44 +234,69 @@ public class Web extends HttpServlet {
                 + "<input type=\"hidden\" name=\"mask\" value=\"1\" class=\"mask\"><button>Analiz et</button></form>";
     }
 
-    // ---------------------------------------------------------------- dumps (home)
+    // ---------------------------------------------------------------- dumps (home): the inbox and the three ways to add a dump
 
-    private String index(HttpServletRequest req) throws IOException {
+    private static final String[][] TABS = {{"sunucu", "Sunucudan Al"}, {"uzak", "Başka Sunucudan Al"}, {"yerel", "Lokalden Yükle"}};
+
+    private String index(HttpServletRequest req, String forced, String error, Map<String, String> form) throws IOException {
         String ctx = esc(req.getContextPath());
+        String asked = forced != null ? forced : req.getParameter("al");
+        String tab = Arrays.stream(TABS).anyMatch(t -> t[0].equals(asked)) ? asked : "sunucu";
         StringBuilder b = new StringBuilder();
-        b.append("<h1>Dump'lar</h1><p class=\"muted\">Gelen kutusundaki .hprof dosyaları. Analiz, belleği hangi thread'in, işin ve SQL'in tuttuğunu birkaç dakikada bulur.</p>");
+        b.append("<h1>Dump'lar</h1>");
 
         for (String id : Jobs.ids()) {
             if (!Jobs.active(id)) continue;
             Map<String, Object> meta = Jobs.json(Jobs.dir(id).resolve("meta.json"));
             Map<String, Object> pr = Jobs.json(Jobs.dir(id).resolve("progress.json"));
             double pct = pr == null ? 0 : dbl(pr.get("percent"));
-            b.append("<a class=\"card live\" href=\"").append(ctx).append("/a/").append(esc(id)).append("\"><div class=\"row\"><span><span class=\"tag info\">Çalışıyor</span> <code>")
+            b.append("<a class=\"card live\" href=\"").append(ctx).append("/a/").append(esc(id)).append("\"><div class=\"row\"><span><span class=\"tag info\">Analiz</span> <code>")
                     .append(esc(meta == null ? id : str(meta.get("file")))).append("</code></span><span class=\"muted\">")
                     .append(esc(pr == null ? "Başlıyor" : str(pr.get("phase")))).append(" · ").append(String.format(Locale.ROOT, "%%%.0f", pct)).append("</span></div>")
                     .append("<progress max=\"100\" value=\"").append(String.format(Locale.ROOT, "%.1f", pct)).append("\"></progress></a>");
         }
+        for (Remote.Transfer t : Remote.list()) {
+            if (!t.active()) continue;
+            b.append("<a class=\"card live\" href=\"").append(ctx).append("/?al=uzak#ekle\"><div class=\"row\"><span><span class=\"tag info\">Aktarım</span> <code>").append(esc(t.name))
+                    .append("</code> <span class=\"muted small\">").append(esc(t.user + "@" + t.host)).append("</span></span><span class=\"muted\">").append(transferText(t)).append("</span></div>")
+                    .append(transferBar(t)).append("</a>");
+        }
 
         List<Jobs.Dump> dumps = Jobs.dumps();
         long free = Uploads.free();
-        b.append("<div class=\"section-head\"><span class=\"muted\"><code>").append(esc(Jobs.inbox().toString())).append("</code>")
-                .append(free >= 0 ? " · boş alan " + bytes(free) : "").append("</span>").append(dumps.isEmpty() ? "" : maskOption()).append("</div>");
+        b.append("<div class=\"section-head\"><h2>Yüklü dump'lar</h2>").append(dumps.isEmpty() ? "" : maskOption()).append("</div>");
         if (dumps.isEmpty()) {
-            b.append("<div class=\"empty\">").append(icon(I_FILE)).append("<div><strong>Gelen kutusu boş.</strong><br><span class=\"muted\">")
-                    .append("Dosyayı <em>Yükle</em> menüsünden gönderin, <em>Sunucuda bul</em> ile seçin ya da <a href=\"").append(ctx).append("/help#kopyala\">scp ile kopyalayın</a>.</span></div></div>");
+            b.append("<div class=\"empty\">").append(icon(I_FILE)).append("<div><strong>Henüz dump yok.</strong><br><span class=\"muted\">Aşağıdan sunucudan seçin, başka bir sunucudan çekin ya da bilgisayarınızdan yükleyin.</span></div></div>");
         } else {
             b.append("<table class=\"list\"><thead><tr><th>Dosya</th><th class=\"num\">Boyut</th><th class=\"hide-sm\">Geliş</th><th></th></tr></thead><tbody>");
             for (Jobs.Dump d : dumps) {
                 b.append("<tr><td><code>").append(esc(d.name())).append("</code>").append(d.settling() ? " <span class=\"tag warn\">kopyalanıyor olabilir</span>" : "").append("</td><td class=\"num\">")
                         .append(bytes(d.size())).append("</td><td class=\"hide-sm\">").append(TIME.format(Instant.ofEpochMilli(d.arrived()))).append(expires(Jobs.dumpExpires(d.arrived()))).append("</td><td><div class=\"acts\">")
                         .append(analyzeForm(ctx, "file", d.name()))
-                        .append("<form method=\"post\" action=\"").append(ctx).append("/inbox/delete\" data-confirm=\"").append(esc(d.name())).append(" gelen kutusundan silinsin mi? Bu geri alınamaz.\">")
+                        .append("<form method=\"post\" action=\"").append(ctx).append("/inbox/delete\" data-confirm=\"").append(esc(d.name())).append(" silinsin mi? Bu geri alınamaz.\">")
                         .append("<input type=\"hidden\" name=\"file\" value=\"").append(esc(d.name())).append("\"><button class=\"ghost\" title=\"Dosyayı sil\">Sil</button></form>")
                         .append("</div></td></tr>");
             }
             b.append("</tbody></table>");
         }
-        return page(req, "/", "Dump'lar", b.toString(), Jobs.activeCount() > 0 ? 5 : 0);
+        b.append("<p class=\"muted small\">Klasör: <code>").append(esc(Jobs.inbox().toString())).append("</code>").append(free >= 0 ? " · boş alan " + bytes(free) : "").append("</p>");
+
+        b.append("<section class=\"card add\" id=\"ekle\"><h2>Dump ekle</h2><nav class=\"tabs\" aria-label=\"Dump ekleme yolu\">");
+        for (int i = 0; i < TABS.length; i++) {
+            boolean on = TABS[i][0].equals(tab);
+            b.append("<a href=\"").append(ctx).append("/?al=").append(TABS[i][0]).append("#ekle\"").append(on ? " class=\"on\" aria-current=\"page\"" : "").append("><span class=\"n\">").append(i + 1)
+                    .append("</span>").append(TABS[i][1]).append("</a>");
+        }
+        b.append("</nav>");
+        switch (tab) {
+            case "uzak" -> remotePanel(b, ctx, error, form == null ? Map.of() : form);
+            case "yerel" -> uploadPanel(b, ctx);
+            default -> serverPanel(b, ctx, req.getParameter("dir"));
+        }
+        b.append("</section>");
+        boolean live = Jobs.activeCount() > 0 || Remote.activeCount() > 0;
+        // the page reloads itself while work runs, but never under a running upload or a half-filled form (app.js)
+        return page(req, "/", "Dump'lar", b.toString(), live ? -5 : 0);
     }
 
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("dd.MM.yyyy").withZone(ZoneId.systemDefault());
@@ -269,80 +311,44 @@ public class Web extends HttpServlet {
         return "<label class=\"check\" title=\"Sonuçtaki SQL metinlerinde değerler ve sayılar, adreslerde parametre değerleri ? ile gösterilir\"><input type=\"checkbox\" id=\"maskAll\" checked> SQL ve URL değerlerini gizle</label>";
     }
 
-    // ---------------------------------------------------------------- upload
+    // ---------------------------------------------------------------- 1. a dump already on this server
 
-    private String upload(HttpServletRequest req) throws IOException {
-        String ctx = esc(req.getContextPath());
-        long free = Uploads.free();
-        StringBuilder b = new StringBuilder();
-        b.append("<h1>Bilgisayardan yükle</h1><p class=\"muted\">Dosya gelen kutusuna gider").append(free >= 0 ? " (boş alan " + bytes(free) + ")" : "")
-                .append(". Bağlantı koparsa aynı dosyayı yeniden seçin; kaldığı yerden devam eder.</p>");
-        b.append("<section class=\"card\" id=\"upload\">")
-                .append("<label class=\"drop\" id=\"drop\"><input type=\"file\" id=\"file\">").append(icon(I_UPLOAD))
-                .append("<strong id=\"dropTitle\">.hprof dosyasını buraya sürükleyin</strong><span class=\"muted\" id=\"dropSub\">ya da seçmek için tıklayın · JDK 17+, sıkıştırılmamış</span></label>")
-                .append("<div class=\"opts\"><label class=\"check\"><input type=\"checkbox\" id=\"auto\" checked> Yükleme bitince analizi başlat</label>")
-                .append("<label class=\"check\"><input type=\"checkbox\" id=\"mask\" checked> SQL ve URL değerlerini gizle</label>")
-                .append("<button id=\"go\" disabled>Yüklemeyi başlat</button></div>")
-                .append("<div id=\"prog\" hidden><progress id=\"bar\" max=\"1000\" value=\"0\"></progress><div class=\"row\"><span id=\"ptext\"></span><span class=\"muted\" id=\"pspeed\"></span></div>")
-                .append("<div class=\"opts\"><button id=\"pause\" class=\"secondary\">Duraklat</button><button id=\"cancel\" class=\"ghost\">İptal et</button></div></div>")
-                .append("<div id=\"msg\" role=\"status\"></div></section>");
-
-        List<Uploads.Partial> ps = Uploads.partials();
-        if (!ps.isEmpty()) {
-            b.append("<h2>Yarım kalan yüklemeler</h2><table class=\"list\"><thead><tr><th>Dosya</th><th class=\"num\">Gelen</th><th class=\"hide-sm\">Son parça</th><th></th></tr></thead><tbody>");
-            for (Uploads.Partial p : ps) {
-                b.append("<tr><td><code>").append(esc(p.name())).append("</code><progress max=\"1000\" value=\"").append(p.size() > 0 ? 1000 * p.done() / p.size() : 0).append("\"></progress></td><td class=\"num\">")
-                        .append(bytes(p.done())).append(" / ").append(bytes(p.size())).append("</td><td class=\"hide-sm\">").append(TIME.format(Instant.ofEpochMilli(p.modified()))).append("</td><td>")
-                        .append("<form method=\"post\" action=\"").append(ctx).append("/upload/cancel\" class=\"inline\" data-confirm=\"Yarım kalan yükleme silinsin mi?\">")
-                        .append("<input type=\"hidden\" name=\"form\" value=\"1\"><input type=\"hidden\" name=\"name\" value=\"").append(esc(p.name())).append("\">")
-                        .append("<input type=\"hidden\" name=\"size\" value=\"").append(p.size()).append("\"><button class=\"ghost\">Sil</button></form></td></tr>");
-            }
-            b.append("</tbody></table>");
-        }
-        return page(req, "/upload", "Yükle", b.toString(), 0);
-    }
-
-    // ---------------------------------------------------------------- server files
-
-    private String browse(HttpServletRequest req) {
-        String ctx = esc(req.getContextPath());
+    private static void serverPanel(StringBuilder b, String ctx, String asked) {
         List<Path> roots = Jobs.roots();
-        String asked = req.getParameter("dir");
         Path dir = asked == null || asked.isBlank() ? null : Jobs.serverDir(asked);
-        StringBuilder b = new StringBuilder();
-        b.append("<h1>Sunucudaki dosyalar</h1><p class=\"muted\">Analiz dosyayı olduğu yerden okur; taşımaz, kopyalamaz.</p>");
-        b.append("<form method=\"get\" action=\"").append(ctx).append("/browse\" class=\"pathbar\"><input type=\"text\" name=\"dir\" aria-label=\"Klasör yolu\" placeholder=\"Klasör yolunu yapıştırın, örn. ")
+        b.append("<p class=\"muted\">Bu sunucudaki izin verilen klasörlerden bir dump seçin. Dosya olduğu yerden okunur; kopyalanmaz, taşınmaz.</p>");
+        b.append("<form method=\"get\" action=\"").append(ctx).append("/\" class=\"pathbar\"><input type=\"hidden\" name=\"al\" value=\"sunucu\"><input type=\"text\" name=\"dir\" aria-label=\"Klasör yolu\" placeholder=\"Klasör yolunu yapıştırın, örn. ")
                 .append(esc(roots.get(0).toString())).append("\" value=\"").append(esc(dir == null && asked != null ? asked : "")).append("\" spellcheck=\"false\" autocomplete=\"off\"><button class=\"secondary\">Git</button></form>");
         if (asked != null && !asked.isBlank() && dir == null)
             b.append("<div class=\"error\">Bu klasör açılamıyor: yok, izin verilen klasörlerin dışında ya da root'a ait.</div>");
+        String base = ctx + "/?al=sunucu&amp;dir=";
 
         if (dir == null) {
-            b.append("<h2>İzin verilen klasörler</h2><table class=\"list\"><tbody>");
+            b.append("<table class=\"list\"><thead><tr><th>İzin verilen klasörler</th></tr></thead><tbody>");
             for (Path r : roots) {
                 boolean ok = Jobs.serverDir(r.toString()) != null;
                 String why = !Files.isDirectory(r) ? "yok" : "root'a ait, açılamaz";
-                b.append("<tr><td>").append(ok ? "<a class=\"entry\" href=\"" + ctx + "/browse?dir=" + url(r.toString()) + "\">" : "<span class=\"entry muted\">").append(icon(I_FOLDER))
+                b.append("<tr><td>").append(ok ? "<a class=\"entry\" href=\"" + base + url(r.toString()) + "#ekle\">" : "<span class=\"entry muted\">").append(icon(I_FOLDER))
                         .append("<code>").append(esc(r.toString())).append("</code>").append(ok ? "</a>" : " <span class=\"tag\">" + why + "</span></span>").append("</td></tr>");
             }
             b.append("</tbody></table>");
-            return page(req, "/browse", "Sunucuda bul", b.toString(), 0);
+            return;
         }
 
         Path root = Jobs.rootOf(dir);
-        b.append("<div class=\"section-head\"><nav class=\"crumbs path\" aria-label=\"Klasör\"><a href=\"").append(ctx).append("/browse\">Klasörler</a>");
+        b.append("<div class=\"section-head\"><nav class=\"crumbs path\" aria-label=\"Klasör\"><a href=\"").append(ctx).append("/?al=sunucu#ekle\">Klasörler</a>");
         Path cur = root;
-        b.append("<span class=\"sep\">›</span><a href=\"").append(ctx).append("/browse?dir=").append(url(root.toString())).append("\"><code>").append(esc(root.toString())).append("</code></a>");
+        b.append("<span class=\"sep\">›</span><a href=\"").append(base).append(url(root.toString())).append("#ekle\"><code>").append(esc(root.toString())).append("</code></a>");
         for (Path seg : root.relativize(dir)) {
             if (seg.toString().isEmpty()) continue;
             cur = cur.resolve(seg);
-            b.append("<span class=\"sep\">/</span><a href=\"").append(ctx).append("/browse?dir=").append(url(cur.toString())).append("\"><code>").append(esc(seg.toString())).append("</code></a>");
+            b.append("<span class=\"sep\">/</span><a href=\"").append(base).append(url(cur.toString())).append("#ekle\"><code>").append(esc(seg.toString())).append("</code></a>");
         }
         List<Jobs.Entry> entries = Jobs.list(dir);
-        boolean anyDump = entries.stream().anyMatch(e -> !e.dir() && e.name().toLowerCase(Locale.ROOT).endsWith(".hprof"));
-        b.append("</nav>").append(anyDump ? maskOption() : "").append("</div>");
+        b.append("</nav></div>");
         b.append("<table class=\"list\"><thead><tr><th>Ad</th><th class=\"num\">Boyut</th><th class=\"hide-sm\">Değiştirilme</th><th></th></tr></thead><tbody>");
         if (!dir.equals(root) && dir.getParent() != null)
-            b.append("<tr><td colspan=\"4\"><a class=\"entry\" href=\"").append(ctx).append("/browse?dir=").append(url(dir.getParent().toString())).append("\">").append(icon(I_FOLDER)).append("..</a></td></tr>");
+            b.append("<tr><td colspan=\"4\"><a class=\"entry\" href=\"").append(base).append(url(dir.getParent().toString())).append("#ekle\">").append(icon(I_FOLDER)).append("..</a></td></tr>");
         int files = 0;
         for (Jobs.Entry e : entries) {
             if (e.dir() && e.locked()) {
@@ -351,7 +357,7 @@ public class Web extends HttpServlet {
                 continue;
             }
             if (e.dir()) {
-                b.append("<tr><td colspan=\"4\"><a class=\"entry\" href=\"").append(ctx).append("/browse?dir=").append(url(e.path().toString())).append("\">").append(icon(I_FOLDER))
+                b.append("<tr><td colspan=\"4\"><a class=\"entry\" href=\"").append(base).append(url(e.path().toString())).append("#ekle\">").append(icon(I_FOLDER))
                         .append(esc(e.name())).append("</a></td></tr>");
                 continue;
             }
@@ -364,10 +370,90 @@ public class Web extends HttpServlet {
         }
         if (files == 0) b.append("<tr><td colspan=\"4\" class=\"muted\">Bu klasörde .hprof dosyası yok").append(entries.isEmpty() ? "" : "; alt klasörlere bakın").append(".</td></tr>");
         b.append("</tbody></table>");
-        return page(req, "/browse", "Sunucuda bul", b.toString(), 0);
     }
 
     private static String url(String s) { return URLEncoder.encode(s, StandardCharsets.UTF_8); }
+
+    // ---------------------------------------------------------------- 2. a dump on another server, over SSH
+
+    private static void remotePanel(StringBuilder b, String ctx, String error, Map<String, String> f) {
+        b.append("<p class=\"muted\">Dump SSH (scp) ile çekilip <code>").append(esc(Jobs.inbox().toString()))
+                .append("</code> klasörüne kaydedilir; adda <code>/</code> kullanılırsa bu klasörün altında alt klasör açılır. Şifre saklanmaz; yalnızca aktarım başlarken kullanılır.</p>");
+        if (error != null) b.append("<div class=\"error\">").append(esc(error)).append("</div>");
+        b.append("<form method=\"post\" action=\"").append(ctx).append("/remote/start\" class=\"grid-form\" autocomplete=\"off\">")
+                .append(field("host", "Sunucu", "text", f.get("host"), "app01.ornek.local ya da 10.0.0.15", "wide", true))
+                .append(field("port", "Port", "number", f.getOrDefault("port", "22"), "22", "narrow", false))
+                .append(field("user", "Kullanıcı", "text", f.get("user"), "kullanıcı adı", "", true))
+                .append(field("pass", "Şifre", "password", null, "", "", true))
+                .append(field("path", "Dump dosyasının yolu", "text", f.get("path"), "/var/dumps/java_pid1234.hprof", "full", true))
+                .append(field("name", "Kaydedilecek ad (isteğe bağlı)", "text", f.get("name"), "boş bırakılırsa dosyanın kendi adı; klasör için: test-dumps/abc.hprof", "full", false))
+                .append("<div class=\"opts full\"><label class=\"check\"><input type=\"checkbox\" name=\"start\" value=\"1\"").append(f.isEmpty() || f.containsKey("start") ? " checked" : "").append("> Aktarım bitince analizi başlat</label>")
+                .append("<label class=\"check\"><input type=\"checkbox\" name=\"mask\" value=\"1\"").append(f.isEmpty() || f.containsKey("mask") ? " checked" : "").append("> SQL ve URL değerlerini gizle</label>")
+                .append("<button>Dump'ı çek</button></div></form>");
+        List<Remote.Transfer> ts = Remote.list();
+        if (ts.isEmpty()) return;
+        b.append("<h3>Aktarımlar</h3><table class=\"list\"><thead><tr><th>Dosya</th><th class=\"hide-sm\">Kaynak</th><th>Durum</th><th></th></tr></thead><tbody>");
+        for (Remote.Transfer t : ts) {
+            b.append("<tr><td><code>").append(esc(t.name)).append("</code>").append(t.active() ? transferBar(t) : "").append("</td><td class=\"hide-sm\"><code class=\"addr\">").append(esc(t.source())).append("</code></td><td>");
+            switch (t.state) {
+                case "done" -> b.append("<span class=\"tag ok\">Tamamlandı</span> <span class=\"muted small\">").append(bytes(t.size)).append("</span>")
+                        .append(t.analysis != null ? " · <a href=\"" + ctx + "/a/" + esc(t.analysis) + "\">analiz</a>" : "");
+                case "failed" -> b.append("<span class=\"tag bad\">Başarısız</span><div class=\"small\">").append(esc(t.error)).append("</div>");
+                case "cancelled" -> b.append("<span class=\"tag\">İptal edildi</span>");
+                default -> b.append("<span class=\"muted\">").append(transferText(t)).append("</span>");
+            }
+            b.append("</td><td class=\"num\"><form method=\"post\" action=\"").append(ctx).append("/remote/cancel\"").append(t.active() ? " data-confirm=\"Aktarım durdurulsun ve gelen kısım silinsin mi?\"" : "")
+                    .append("><input type=\"hidden\" name=\"id\" value=\"").append(esc(t.id)).append("\"><button class=\"ghost\">").append(t.active() ? "İptal et" : "Kaldır").append("</button></form></td></tr>");
+        }
+        b.append("</tbody></table>");
+    }
+
+    private static String field(String name, String label, String type, String value, String hint, String cls, boolean required) {
+        return "<label class=\"field " + cls + "\"><span>" + esc(label) + "</span><input type=\"" + type + "\" name=\"" + name + "\"" + (value == null ? "" : " value=\"" + esc(value) + "\"")
+                + (hint.isEmpty() ? "" : " placeholder=\"" + esc(hint) + "\"") + (required ? " required" : "") + (type.equals("number") ? " min=\"1\" max=\"65535\"" : "")
+                + (type.equals("password") ? " autocomplete=\"new-password\"" : " spellcheck=\"false\"") + "></label>";
+    }
+
+    private static String transferText(Remote.Transfer t) {
+        return switch (t.state) {
+            case "connecting" -> "Bağlanıyor…";
+            case "checking" -> "Kontrol ediliyor…";
+            default -> t.size > 0 ? bytes(t.done()) + " / " + bytes(t.size) + String.format(Locale.ROOT, " · %%%.0f", 100.0 * t.done() / t.size) : bytes(t.done());
+        };
+    }
+
+    private static String transferBar(Remote.Transfer t) {
+        return t.size > 0 ? "<progress max=\"1000\" value=\"" + 1000 * t.done() / t.size + "\"></progress>" : "<progress></progress>";
+    }
+
+    // ---------------------------------------------------------------- 3. a dump on the user's computer
+
+    private static void uploadPanel(StringBuilder b, String ctx) throws IOException {
+        long free = Uploads.free();
+        b.append("<p class=\"muted\">Dosya tarayıcıdan parça parça yüklenir").append(free >= 0 ? " (boş alan " + bytes(free) + ")" : "")
+                .append(". Bağlantı koparsa aynı dosyayı yeniden seçin; kaldığı yerden devam eder.</p>");
+        b.append("<div id=\"upload\">")
+                .append("<label class=\"drop\" id=\"drop\"><input type=\"file\" id=\"file\">").append(icon(I_UPLOAD))
+                .append("<strong id=\"dropTitle\">.hprof dosyasını buraya sürükleyin</strong><span class=\"muted\" id=\"dropSub\">ya da seçmek için tıklayın · JDK 17+, sıkıştırılmamış</span></label>")
+                .append("<div class=\"opts\"><label class=\"check\"><input type=\"checkbox\" id=\"auto\" checked> Yükleme bitince analizi başlat</label>")
+                .append("<label class=\"check\"><input type=\"checkbox\" id=\"mask\" checked> SQL ve URL değerlerini gizle</label>")
+                .append("<button id=\"go\" disabled>Yüklemeyi başlat</button></div>")
+                .append("<div id=\"prog\" hidden><progress id=\"bar\" max=\"1000\" value=\"0\"></progress><div class=\"row\"><span id=\"ptext\"></span><span class=\"muted\" id=\"pspeed\"></span></div>")
+                .append("<div class=\"opts\"><button id=\"pause\" class=\"secondary\">Duraklat</button><button id=\"cancel\" class=\"ghost\">İptal et</button></div></div>")
+                .append("<div id=\"msg\" role=\"status\"></div></div>");
+
+        List<Uploads.Partial> ps = Uploads.partials();
+        if (ps.isEmpty()) return;
+        b.append("<h3>Yarım kalan yüklemeler</h3><table class=\"list\"><thead><tr><th>Dosya</th><th class=\"num\">Gelen</th><th class=\"hide-sm\">Son parça</th><th></th></tr></thead><tbody>");
+        for (Uploads.Partial p : ps) {
+            b.append("<tr><td><code>").append(esc(p.name())).append("</code><progress max=\"1000\" value=\"").append(p.size() > 0 ? 1000 * p.done() / p.size() : 0).append("\"></progress></td><td class=\"num\">")
+                    .append(bytes(p.done())).append(" / ").append(bytes(p.size())).append("</td><td class=\"hide-sm\">").append(TIME.format(Instant.ofEpochMilli(p.modified()))).append("</td><td>")
+                    .append("<form method=\"post\" action=\"").append(ctx).append("/upload/cancel\" class=\"inline\" data-confirm=\"Yarım kalan yükleme silinsin mi?\">")
+                    .append("<input type=\"hidden\" name=\"form\" value=\"1\"><input type=\"hidden\" name=\"name\" value=\"").append(esc(p.name())).append("\">")
+                    .append("<input type=\"hidden\" name=\"size\" value=\"").append(p.size()).append("\"><button class=\"ghost\">Sil</button></form></td></tr>");
+        }
+        b.append("</tbody></table>");
+    }
 
     // ---------------------------------------------------------------- analyses
 
@@ -405,35 +491,29 @@ public class Web extends HttpServlet {
         return b.append("</tbody></table>").toString();
     }
 
-    // ---------------------------------------------------------------- help
+    // ---------------------------------------------------------------- application settings
 
-    private String help(HttpServletRequest req) {
+    private String settings(HttpServletRequest req) {
         String in = Jobs.inbox().toString();
         long free = Uploads.free();
-        StringBuilder b = new StringBuilder("<h1>Yardım</h1>");
-        b.append("<nav class=\"subnav\"><a href=\"#kopyala\">scp ile kopyalama</a><a href=\"#otomatik\">OOM'da otomatik dump</a><a href=\"#ayarlar\">Ayarlar</a><a href=\"#sinirlar\">Sınırlar</a></nav>");
-        b.append("<section class=\"card\" id=\"kopyala\"><h2>scp ile kopyalama</h2><p>Kopyalama bitmeden analiz başlamasın diye dosyayı <code>.part</code> uzantısıyla gönderip bitince adını değiştirin:</p>")
-                .append("<pre>scp dump.hprof sunucu:").append(esc(in)).append("/dump.hprof.part</pre><pre>ssh sunucu mv ").append(esc(in)).append("/dump.hprof.part ").append(esc(in)).append("/dump.hprof</pre>")
-                .append("<p class=\"muted\">Dosya sıkıştırılmışsa önce açın: <code>gunzip dump.hprof.gz</code></p></section>");
-        b.append("<section class=\"card\" id=\"otomatik\"><h2>OOM'da otomatik dump</h2><p>İzlenen uygulamanın JVM parametrelerine:</p>")
-                .append("<pre>-XX:+HeapDumpOnOutOfMemoryError\n-XX:HeapDumpPath=").append(esc(in)).append("</pre>")
-                .append("<p class=\"muted\">Dump doğrudan gelen kutusuna yazılır ve burada listelenir. Yazma sürerken dosyanın yanında “kopyalanıyor olabilir” görünür.</p></section>");
-        b.append("<section class=\"card\" id=\"ayarlar\"><h2>Ayarlar</h2><p class=\"muted\">Değiştirmek için instance'ın <code>bin/setenv.sh</code> dosyası düzenlenip Tomcat yeniden başlatılır.</p><table><tbody>")
-                .append(setting("HEAP_ANALYZER_INBOX", in, "Gelen kutusu ve tarayıcıdan yüklenen dosyalar; verilmezse JVM'in çalıştığı klasörde dumps" + (free >= 0 ? " · boş alan " + bytes(free) : "")))
-                .append(setting("HEAP_ANALYZER_ROOTS", joinRoots(), "Sunucuda bul menüsünün açabildiği klasörler; verilmezse gelen kutusu. root'a ait klasörler açılmaz"))
-                .append(setting("HEAP_ANALYZER_DUMP_DAYS", String.valueOf(Jobs.dumpDays()), "Gelen kutusundaki dump ve yarım yüklemelerin silinmeden önce kaldığı gün; 0 silmez. Diğer klasörlerdeki dosyalara dokunulmaz"))
+        StringBuilder b = new StringBuilder("<h1>Uygulama Ayarları</h1>");
+        b.append("<section class=\"card\" id=\"ayarlar\"><h2>Ayarlar</h2><p class=\"muted\">Değiştirmek için instance'ın <code>bin/setenv.sh</code> dosyası düzenlenip Tomcat yeniden başlatılır.</p><div class=\"scroll\"><table class=\"settings\"><tbody>")
+                .append(setting("HEAP_ANALYZER_INBOX", in, "Dump'ların kaydedildiği klasör: yüklenen ve başka sunucudan çekilen dosyalar buraya gelir; verilmezse JVM'in çalıştığı klasörde dumps" + (free >= 0 ? " · boş alan " + bytes(free) : "")))
+                .append(setting("HEAP_ANALYZER_ROOTS", joinRoots(), "Sunucudan Al sekmesinin açabildiği klasörler; verilmezse dump klasörü. root'a ait klasörler açılmaz"))
+                .append(setting("HEAP_ANALYZER_DUMP_DAYS", String.valueOf(Jobs.dumpDays()), "Dump klasöründeki dosyaların silinmeden önce kaldığı gün; 0 silmez. Diğer klasörlerdeki dosyalara dokunulmaz"))
                 .append(setting("HEAP_ANALYZER_RESULT_DAYS", String.valueOf(Jobs.resultDays()), "Analiz sonuçlarının saklandığı gün; 0 silmez"))
-                .append(setting("HEAP_ANALYZER_DATA", Jobs.data().toString(), "Analiz sonuçları"))
+                .append(setting("HEAP_ANALYZER_DATA", Jobs.data().toString(), "Analiz sonuçları ve başka sunucuların SSH anahtarları (known_hosts)"))
                 .append(setting("HEAP_ANALYZER_XMX", Jobs.xmx(), "Analiz JVM'inin heap'i"))
                 .append(setting("HEAP_ANALYZER_THREADS", String.valueOf(Jobs.readers()), "Paralel okuyucu thread sayısı"))
-                .append("</tbody></table></section>");
+                .append("</tbody></table></div></section>");
         b.append("<section class=\"card\" id=\"sinirlar\"><h2>Sınırlar</h2><ul>")
                 .append("<li>JDK 17+ HotSpot, sıkıştırılmamış <code>.hprof</code>.</li>")
                 .append("<li>Tutulan bellek tahminidir (4 seviye örnekleme); tam retained size değildir.</li>")
                 .append("<li>Bir nesneye birden çok yerden erişiliyorsa ilk bulunan sahip gösterilir.</li>")
                 .append("<li>“Neden?” bölümü yalnızca bellekte hâlâ duran nesnelerden çıkar: çalışıp bitmiş ve silinmiş sorgu/servis çağrıları sayılamaz. Verinin hangi sorgudan geldiği tablo adı ile sınıf adı benzerliğinden tahmin edilir.</li>")
+                .append("<li>Başka sunucudan alma SSH şifresiyle çalışır (scp). Sunucunun anahtarı ilk bağlantıda kaydedilir; sonra değişirse aktarım reddedilir.</li>")
                 .append("<li>Kimlik doğrulama yok; uygulamaya yalnızca güvenilen ağdan erişilmeli.</li></ul></section>");
-        return page(req, "/help", "Yardım", b.toString(), 0);
+        return page(req, "/settings", "Uygulama Ayarları", b.toString(), 0);
     }
 
     private static String setting(String k, String v, String what) {
@@ -519,8 +599,13 @@ public class Web extends HttpServlet {
                 b.append("<section class=\"card holder\"><div class=\"row\"><div><span class=\"rank\">").append(rank).append("</span><span class=\"tag\">").append(kind).append("</span> <strong class=\"hname\">")
                         .append(esc(str(h.get("name")))).append("</strong></div><div class=\"big\">~").append(bytes(num(h.get("bytes")))).append(" <span class=\"muted\">")
                         .append(String.format(Locale.ROOT, "%%%.1f", share * 100)).append("</span></div></div>")
-                        .append("<progress max=\"1000\" value=\"").append(Math.round(share * 1000)).append("\"></progress>");
+                        .append("<progress max=\"1000\" value=\"").append(Math.round(share * 1000)).append("\"></progress>")
+                        .append("<div class=\"secbar\"><button type=\"button\" class=\"link\" data-sec=\"open\">Tümünü aç</button><button type=\"button\" class=\"link\" data-sec=\"close\">Tümünü kapat</button></div>");
                 Map<String, Object> cause = map(h.get("cause"));
+                for (Map<String, Object> fl : list(cause.get("flows")))
+                    b.append("<div class=\"flowline\"><span class=\"tag info\">").append(esc(fl.get("op") == null ? "SQL" : str(fl.get("op")))).append("</span> <code>").append(esc(str(fl.get("table"))))
+                            .append("</code> · ").append(count(num(fl.get("count")))).append(" kayıt · bellekte ~").append(bytes(num(fl.get("bytes"))))
+                            .append(fl.get("round_trips") == null ? "" : " · ~" + count(num(fl.get("round_trips"))) + " DB gidişi").append("</div>");
                 Map<String, Object> batch = map(cause.get("batch"));
                 if (!th.isEmpty() && (th.get("job") != null || th.get("step") != null || !batch.isEmpty())) {
                     b.append("<dl>");
@@ -541,15 +626,15 @@ public class Web extends HttpServlet {
                     b.append(why(cause));
                 }
                 List<Map<String, Object>> its = list(h.get("items"));
+                List<Object> frames = th.isEmpty() ? List.of() : rawList(th.get("frames"));
                 if (!its.isEmpty()) {
-                    boolean open = rawList(cause.get("findings")).isEmpty();
-                    b.append("<details").append(open ? " open" : "").append("><summary>Nesneden köke zincirler (").append(its.size()).append(")</summary>");
+                    b.append(tree(h, its, frames, list(cause.get("data"))));
+                    b.append("<details class=\"sec\"><summary>Teknik ayrıntı: nesneden köke zincirler (").append(its.size()).append(")</summary>");
                     for (Map<String, Object> it : its) b.append(item(it, str(h.get("name"))));
                     b.append("</details>");
                 }
-                List<Object> frames = th.isEmpty() ? List.of() : rawList(th.get("frames"));
                 if (!frames.isEmpty()) {
-                    b.append("<details><summary>Thread stack (").append(frames.size()).append(" satır)</summary><pre class=\"stack\">");
+                    b.append("<details class=\"sec\"><summary>Thread stack (").append(frames.size()).append(" satır)</summary><pre class=\"stack\">");
                     for (Object f : frames) b.append("at ").append(esc(str(f))).append('\n');
                     b.append("</pre></details>");
                 }
@@ -600,18 +685,50 @@ public class Web extends HttpServlet {
 
     /** Why the holder keeps so much: plain findings, the collections the memory sits in, and the queries and services near the thread. */
     private String why(Map<String, Object> c) {
-        List<Object> find = rawList(c.get("findings"));
-        List<Map<String, Object>> data = list(c.get("data"));
+        List<Object> find = rawList(c.get("findings")), story = rawList(c.get("story"));
+        List<Map<String, Object>> data = list(c.get("data")), flows = list(c.get("flows"));
         List<Map<String, Object>> src = list(c.get("sources"));
-        if (find.isEmpty() && data.isEmpty() && src.isEmpty()) return "";
+        if (find.isEmpty() && data.isEmpty() && src.isEmpty() && story.isEmpty()) return "";
         StringBuilder b = new StringBuilder("<div class=\"why\">");
+        if (!story.isEmpty()) {
+            b.append("<details class=\"sec\" open><summary>Ne oluyor?</summary><ol class=\"findings story\">");
+            for (Object f : story) b.append("<li>").append(esc(str(f)).replaceAll("`([^`]+)`", "<code>$1</code>")).append("</li>");
+            b.append("</ol></details>");
+        }
+        if (!flows.isEmpty()) {
+            b.append("<details class=\"sec\" open><summary>Veri akışı</summary><div class=\"scroll\"><table class=\"compact\"><thead><tr><th>Tablo</th><th>İşlem</th><th class=\"num\">Kayıt</th><th class=\"num\">Bellekte</th><th>SQL</th><th class=\"num\" title=\"Bu kayıtlar için veritabanına yaklaşık gidiş sayısı\">DB'ye gidiş</th></tr></thead><tbody>");
+            for (Map<String, Object> fl : flows) {
+                b.append("<tr><td><code>").append(esc(str(fl.get("table")))).append("</code><div class=\"muted small\">").append(esc(str(fl.get("how")))).append("</div></td><td><span class=\"tag\">")
+                        .append(esc(fl.get("op") == null ? "?" : str(fl.get("op")))).append("</span></td><td class=\"num\">").append(count(num(fl.get("count")))).append("</td><td class=\"num\">~")
+                        .append(bytes(num(fl.get("bytes")))).append("</td><td>").append(fl.get("sql") == null ? "" : "<pre class=\"sql\">" + esc(str(fl.get("sql"))) + "</pre>")
+                        .append(fl.get("sequence") == null ? "" : "<div class=\"muted small\">Her kayıt için: <code>" + esc(str(fl.get("sequence"))) + "</code></div>")
+                        .append("</td><td class=\"num\">").append(fl.get("round_trips") == null ? "" : "~" + count(num(fl.get("round_trips")))).append("</td></tr>");
+            }
+            b.append("</tbody></table></div>");
+            for (Map<String, Object> fl : flows) {
+                List<Map<String, Object>> st = list(fl.get("statements"));
+                if (st.isEmpty()) continue;
+                b.append("<p class=\"muted small\">Hibernate'in <code>").append(esc(str(fl.get("table"))))
+                        .append("</code> için hazır tuttuğu SQL'ler (").append(st.size()).append("). Bunlar bellekte çalışmış sorgu olarak değil, eşleme olarak duruyor; ")
+                        .append("tutulan kayıtlar için hangisinin kaç kez çalışacağı aşağıda.</p>")
+                        .append("<div class=\"scroll\"><table class=\"compact\"><thead><tr><th>Ne zaman çalışır</th><th>SQL</th><th class=\"num\" title=\"Bellekte tutulan kayıtlar flush edilince bu SQL'in yaklaşık çalışma sayısı\">Bu kayıtlar için</th></tr></thead><tbody>");
+                for (Map<String, Object> s : st) {
+                    b.append("<tr><td>").append(esc(str(s.get("role"))));
+                    if (s.get("field") != null) b.append("<div class=\"muted small\">").append(esc(str(s.get("field")))).append("</div>");
+                    b.append("</td><td><pre class=\"sql\">").append(esc(str(s.get("sql")))).append("</pre></td><td class=\"num\">")
+                            .append(s.get("runs") == null ? "<span class=\"muted\">gerekirse</span>" : "~" + count(num(s.get("runs"))) + " kez").append("</td></tr>");
+                }
+                b.append("</tbody></table></div>");
+            }
+            b.append("</details>");
+        }
         if (!find.isEmpty()) {
-            b.append("<h3>Neden?</h3><ul class=\"findings\">");
+            b.append("<details class=\"sec\" open><summary>").append(story.isEmpty() ? "Neden?" : "Diğer bulgular").append("</summary><ul class=\"findings\">");
             for (Object f : find) b.append("<li>").append(esc(str(f)).replaceAll("`([^`]+)`", "<code>$1</code>")).append("</li>");
-            b.append("</ul>");
+            b.append("</ul></details>");
         }
         if (!data.isEmpty()) {
-            b.append("<h3>Bellekteki veri</h3><div class=\"scroll\"><table class=\"compact\"><thead><tr><th>Nerede</th><th>Yapı</th><th>Eleman</th><th class=\"num\">Adet</th><th class=\"num\">Boyut</th><th class=\"num\">Eleman başı</th></tr></thead><tbody>");
+            b.append("<details class=\"sec\" open><summary>Bellekteki veri</summary><div class=\"scroll\"><table class=\"compact\"><thead><tr><th>Nerede</th><th>Yapı</th><th>Eleman</th><th class=\"num\">Adet</th><th class=\"num\">Boyut</th><th class=\"num\">Eleman başı</th></tr></thead><tbody>");
             for (Map<String, Object> d : data) {
                 String shape = Causes.simple(str(d.get("collection")));
                 if (d.get("lists") != null) shape = Causes.simple(str(d.get("lists_class"))) + " içinde " + count(num(d.get("lists"))) + " × " + shape;
@@ -620,16 +737,17 @@ public class Web extends HttpServlet {
                         .append(d.get("count") == null ? "?" : count(num(d.get("count")))).append("</td><td class=\"num\">~").append(bytes(num(d.get("bytes"))))
                         .append("</td><td class=\"num\">").append(d.get("per_element") == null ? "" : "~" + bytes(num(d.get("per_element")))).append("</td></tr>");
             }
-            b.append("</tbody></table></div>");
+            b.append("</tbody></table></div></details>");
         }
         if (!src.isEmpty()) {
-            b.append("<h3>Veri kaynakları</h3><div class=\"scroll\"><table class=\"compact\"><thead><tr><th>Tür</th><th>Sorgu / adres</th><th class=\"num\" title=\"Bu sorgu ya da çağrıya ait, bellekte hâlâ duran statement, result set, yanıt ya da metin sayısı\">Bellekte</th>")
+            b.append("<details class=\"sec\" open><summary>Veri kaynakları</summary><div class=\"scroll\"><table class=\"compact\"><thead><tr><th>Tür</th><th>Sorgu / adres</th><th class=\"num\" title=\"Bu sorgu ya da çağrıya ait, bellekte hâlâ duran statement, result set, yanıt ya da metin sayısı\">Bellekte</th>")
                     .append("<th class=\"num\">fetchSize</th><th class=\"num\" title=\"Bu kaynaktan geldiği düşünülen veri: satır sayısı ve boyutu\">Veri</th><th class=\"num\" title=\"Satır sayısı / fetchSize: veritabanına yaklaşık gidiş sayısı\">DB'ye gidiş</th></tr></thead><tbody>");
             for (Map<String, Object> d : src) {
                 String kind = str(d.get("kind"));
                 b.append("<tr><td><span class=\"tag\">").append(esc(kind)).append("</span></td><td>");
                 if (kind.equals("SQL")) b.append("<pre class=\"sql\">").append(esc(str(d.get("text")))).append("</pre>");
                 else b.append("<code class=\"addr\">").append(esc(str(d.get("text")))).append("</code>");
+                if (d.get("mapping") != null) b.append("<div class=\"small\">Hibernate eşlemesi, çalışmış sorgu değil: ").append(esc(str(d.get("mapping")))).append("</div>");
                 if (d.get("where") != null) b.append("<div class=\"muted small\">").append(esc(str(d.get("where")))).append("</div>");
                 long rows = num(d.get("data_rows")) > 0 ? num(d.get("data_rows")) : num(d.get("rows"));
                 String amount = rows > 0 ? count(rows) + " satır" : "";
@@ -641,7 +759,7 @@ public class Web extends HttpServlet {
                         .append(d.get("fetch_size") == null ? "" : count(num(d.get("fetch_size")))).append("</td><td class=\"num\">").append(amount)
                         .append("</td><td class=\"num\">").append(d.get("round_trips") == null ? "" : "~" + count(num(d.get("round_trips")))).append("</td></tr>");
             }
-            b.append("</tbody></table></div>");
+            b.append("</tbody></table></div></details>");
         }
         return b.append("</div>").toString();
     }
@@ -654,6 +772,101 @@ public class Web extends HttpServlet {
         if (num(d.get("responses")) > 0) p.add(num(d.get("responses")) + " yanıt");
         if (num(d.get("copies")) > 0) p.add(num(d.get("copies")) + " ayrı metin");
         return String.join(", ", p);
+    }
+
+    // ---------------------------------------------------------------- how the memory hangs together: the thread's stack as a tree
+
+    /**
+     * The holder's objects as a tree: the thread, the frames of its stack that hold something (outermost first, each one called by the one
+     * above it), and under each frame what it keeps, in plain words, with its size and element count.
+     */
+    private String tree(Map<String, Object> h, List<Map<String, Object>> its, List<Object> frameList, List<Map<String, Object>> data) {
+        List<String> frames = new ArrayList<>();
+        for (Object o : frameList) frames.add(str(o));
+        long total = Math.max(1, num(h.get("bytes")));
+        TreeMap<Integer, List<Map<String, Object>>> byFrame = new TreeMap<>(Comparator.reverseOrder());
+        List<Map<String, Object>> loose = new ArrayList<>();
+        for (Map<String, Object> it : its) {
+            String root = str(it.get("root"));
+            int i = root.startsWith(Causes.LOCAL) ? frames.indexOf(root.substring(Causes.LOCAL.length())) : -1;
+            if (i >= 0) byFrame.computeIfAbsent(i, k -> new ArrayList<>()).add(it); else loose.add(it);
+        }
+        StringBuilder b = new StringBuilder("<details class=\"sec tree-wrap\" open><summary>Bellek nasıl bağlı?</summary><div class=\"tree\"><div class=\"tnode holder\">")
+                .append(esc(str(h.get("name")))).append(" <span class=\"muted\">~").append(bytes(num(h.get("bytes")))).append("</span></div><ul>");
+        // an object that is a collection's own array has no element class on its chain: take it from the collection's row
+        for (Map<String, Object> it : its) {
+            if (it.get("element") != null || it.get("count") == null) continue;
+            for (Map<String, Object> d : data) if (num(d.get("count")) == num(it.get("count")) && d.get("element") != null) { it.put("element", d.get("element")); break; }
+        }
+        for (Map<String, Object> it : loose) b.append(leaf(it, null, total));
+        List<Integer> idx = new ArrayList<>(byFrame.keySet());
+        int open = 0;
+        for (int k = 0; k < idx.size(); k++) {
+            int i = idx.get(k);
+            b.append("<li>");
+            if (k > 0) {
+                // the calls between the previous frame and this one
+                List<String> between = new ArrayList<>();
+                for (int j = idx.get(k - 1) - 1; j > i; j--) if (!frames.get(j).contains("$Proxy") && !frames.get(j).startsWith("jdk.internal.reflect")) between.add(Causes.shortCall(frames.get(j)));
+                b.append("<div class=\"tvia\">").append(between.isEmpty() ? "çağırdı" : "çağırdı: " + esc(String.join(" → ", between))).append("</div>");
+            }
+            String fr = frames.get(i);
+            boolean app = !Causes.framework(fr);
+            b.append("<div class=\"tnode frame").append(app ? " app" : "").append("\"><code>").append(esc(Causes.method(fr))).append("</code> <span class=\"muted small\">")
+                    .append(esc(Causes.lineOf(fr))).append(app ? " · uygulama kodu" : "").append("</span></div><ul>");
+            for (Map<String, Object> it : byFrame.get(i)) b.append(leaf(it, fr, total));
+            open++;
+        }
+        for (int k = 0; k < open; k++) b.append("</ul></li>");
+        b.append("</ul></div>");
+        // structures that point at the same records
+        Map<Long, Integer> sizes = new HashMap<>();
+        for (Map<String, Object> it : its) if (num(it.get("count")) >= 10_000) sizes.merge(num(it.get("count")) / 10_000, 1, Integer::sum);
+        int same = sizes.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+        if (same >= 2) b.append("<p class=\"muted small\">").append(same).append(" yapı aynı sayıda kaydı gösteriyor: kayıtların kendisi bellekte bir kez var, ama her yapı onları ayrıca tutuyor; hiçbiri bırakılmadan bu bellek boşalmaz.</p>");
+        return b.append("</details>").toString();
+    }
+
+    private String leaf(Map<String, Object> it, String frame, long total) {
+        String chain = str(it.get("chain_text"));
+        long est = it.get("estimate") == null ? 0 : num(it.get("estimate"));
+        StringBuilder b = new StringBuilder("<li class=\"leaf\"><div class=\"tnode data\"><div class=\"trow\"><strong>").append(esc(label(it, frame))).append("</strong><span>")
+                .append(est > 0 ? "~" + bytes(est) : "örnek").append("</span></div>");
+        if (est > 0) b.append("<meter min=\"0\" max=\"").append(total).append("\" value=\"").append(Math.min(est, total)).append("\"></meter>");
+        StringBuilder what = new StringBuilder();
+        if (it.get("count") != null) what.append(count(num(it.get("count")))).append(" ").append(it.get("element") == null ? "eleman" : Causes.simple(str(it.get("element"))))
+                .append(" · ").append(Causes.simple(str(it.get("collection"))));
+        else what.append(Causes.simple(str(it.get("class"))));
+        b.append("<div class=\"muted small\">").append(esc(what.toString())).append("</div>");
+        StringBuilder path = new StringBuilder();
+        for (String part : chain.split(" → ")) {
+            String cls = part, field = "";
+            Matcher m = FIELD.matcher(part);
+            if (m.matches()) { cls = m.group(1); field = m.group(2); }
+            path.append(path.length() > 0 ? " → " : "").append(Causes.simple(cls)).append(field.isEmpty() ? "" : "." + field);
+        }
+        if (chain.contains(" → ")) b.append("<div class=\"tpath\"><code>").append(esc(path.toString())).append("</code></div>");
+        b.append("</div></li>");
+        return b.toString();
+    }
+
+    private static final java.util.regex.Pattern FIELD = java.util.regex.Pattern.compile("(.*?[A-Za-z0-9_$\\]]+)\\.([a-z_$][A-Za-z0-9_$]*|\\[[0-9…]*\\]|[a-z]+ × [0-9.]+)");
+
+    /** What an object on a chain is, in plain words: Hibernate's session maps, a temporary array of a flush, the code's own list. */
+    private static String label(Map<String, Object> it, String frame) {
+        String c = str(it.get("chain_text")), coll = Causes.simple(str(it.get("collection")));
+        if (c.contains("entityEntries")) return "Hibernate oturumu: entity durum kayıtları (EntityEntry)";
+        if (c.contains("entitiesByKey")) return "Hibernate oturumu: id → entity önbelleği (1. seviye önbellek)";
+        if (c.contains("collectionEntries") || c.contains("collectionsByKey")) return "Hibernate oturumu: koleksiyon kayıtları";
+        if (c.contains("proxiesByKey")) return "Hibernate oturumu: proxy nesneleri";
+        if (c.contains("ActionQueue.insertions")) return "Hibernate: bekleyen INSERT işlemleri";
+        if (c.contains("ActionQueue.updates")) return "Hibernate: bekleyen UPDATE işlemleri";
+        if (c.contains("ActionQueue.deletions")) return "Hibernate: bekleyen DELETE işlemleri";
+        boolean local = frame != null, app = local && !Causes.framework(frame);
+        if (!c.contains(" → ") && c.endsWith("[]")) return local && frame.contains("Flush") ? "Flush sırasında alınan geçici kopya (" + Causes.simple(c) + ")" : "Geçici dizi (" + Causes.simple(c) + ")";
+        if (app && it.get("collection") != null) return "Kodun kendi " + (coll.endsWith("Map") ? "map'i" : coll.endsWith("Set") ? "küme'si" : "listesi") + " (" + coll + ", yerel değişken)";
+        if (it.get("collection") != null) return coll + (local ? " (yerel değişken)" : "");
+        return Causes.simple(str(it.get("class"))) + (local ? " (yerel değişken)" : "");
     }
 
     /** One object and its way to the root; the root line is left out when it only repeats the holder's name. */

@@ -1,4 +1,4 @@
-// Confirmations for destructive forms, and the chunked, resumable upload on the upload page.
+// Confirmations for destructive forms, the reload of pages with work running, and the chunked, resumable upload.
 (function () {
   'use strict';
   var ctx = document.body.getAttribute('data-ctx') || '';
@@ -9,6 +9,21 @@
     // the list's single "SQL değerlerini gizle" switch decides for whichever Analiz et button was pressed
     var mask = e.target.querySelector('input.mask'), all = document.getElementById('maskAll');
     if (mask && all) mask.disabled = !all.checked;
+  });
+
+  // pages with work running reload themselves, but never under a running upload or a form that has been typed into
+  var every = parseInt(document.body.getAttribute('data-refresh') || '0', 10), typed = false;
+  document.addEventListener('input', function () { typed = true; });
+  if (every > 0) setInterval(function () { if (!typed && !window.uploading) location.reload(); }, every * 1000);
+
+  // a holder card's sections open or close together
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest ? e.target.closest('[data-sec]') : null;
+    if (!t) return;
+    var card = t.closest('.card');
+    if (!card) return;
+    var open = t.getAttribute('data-sec') === 'open';
+    card.querySelectorAll('details.sec').forEach(function (d) { d.open = open; });
   });
 
   var box = document.getElementById('upload');
@@ -109,6 +124,7 @@
   }
 
   async function start() {
+    window.uploading = true;
     running = true; paused = false; cancelled = false;
     go.disabled = true; input.disabled = true;
     prog.hidden = false; pause.textContent = 'Duraklat';
@@ -150,11 +166,11 @@
       if ($('mask').checked) opts.mask = 1;
       var d = await request('POST', ctx + '/upload/done?' + q(opts));
       if (d.status !== 200) throw new Error(d.body.error || ('Sunucu hatası ' + d.status));
-      running = false;
+      running = false; window.uploading = false;
       say(d.body.file + ' gelen kutusunda. ' + (d.body.analysis ? 'Analiz sayfasına geçiliyor…' : 'Dump\'lar sayfasına geçiliyor…'), 'ok');
       setTimeout(function () { location.href = ctx + (d.body.analysis ? '/a/' + encodeURIComponent(d.body.analysis) : '/'); }, 800);
     } catch (err) {
-      running = false;
+      running = false; window.uploading = false;
       if (cancelled) { discard(); return; }
       if (paused || err.message === 'abort') {
         pause.textContent = 'Devam et';

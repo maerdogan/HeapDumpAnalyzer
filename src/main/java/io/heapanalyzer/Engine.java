@@ -86,13 +86,14 @@ final class Engine implements AutoCloseable {
         for (P1 w : ws) {
             objects += w.objects; heapBytes += w.bytes;
             for (long[] r : w.roots) {
+                if (r[0] == 0) continue;
                 Root nr = new Root((int) r[1], (int) r[2], (int) r[3]);
                 Root old = roots.get(r[0]);
                 if (old == null || (!old.ofThread() && nr.ofThread())) roots.put(r[0], nr);
             }
             for (long[] t : w.threads) threadObjs.put((int) t[1], new long[]{t[0], t[2]});
-            for (ClassInfo c : w.classes) classes.put(c.id, c);
-            for (long[] s : w.statics) statics.putIfAbsent(s[0], new StaticRef(s[1], s[2]));
+            for (ClassInfo c : w.classes) if (c.id != 0) classes.put(c.id, c);
+            for (long[] s : w.statics) if (s[0] != 0) statics.putIfAbsent(s[0], new StaticRef(s[1], s[2]));
             w.hist.forEach((k, v) -> {
                 long[] m = hist.get(k);
                 if (m == null) { hist.put(k, v); return; }
@@ -147,19 +148,22 @@ final class Engine implements AutoCloseable {
                     long id = in.id();
                     byte[] s = new byte[(int) (len - idSize)];
                     in.read(s, 0, s.length);
-                    utf8.put(id, new String(s, StandardCharsets.UTF_8));
+                    if (id != 0) utf8.put(id, new String(s, StandardCharsets.UTF_8));
                 }
                 case LOAD_CLASS -> {
                     int serial = in.u4();
                     long cid = in.id();
                     in.u4();
                     String n = utf8.get(in.id());
+                    // some JVMs write class records with id 0 (no class object): nothing in the heap can point to them
+                    if (cid == 0) break;
                     classNames.put(cid, n == null ? "class@" + Long.toHexString(cid) : javaName(n));
                     classBySerial.put(serial, cid);
                 }
                 case FRAME -> {
                     long fid = in.id(), m = in.id(), sig = in.id(), src = in.id();
-                    frames.put(fid, new Frame(m, sig, src, in.u4(), in.u4()));
+                    int cls = in.u4(), line = in.u4();
+                    if (fid != 0) frames.put(fid, new Frame(m, sig, src, cls, line));
                 }
                 case TRACE -> {
                     int serial = in.u4(), thread = in.u4(), n = in.u4();
@@ -388,13 +392,33 @@ final class Engine implements AutoCloseable {
         LongMap.Longs linked; // for linked structures: object -> the object of the same class that refers to it; null when too large
     }
 
-    /** other: the referrer is of another class than the object, which leads out of a linked structure rather than along it. */
-    record Found(int group, Parent parent, boolean other) {
-        boolean better(Found o) { return o == null || (other && !o.other) || (other == o.other && group < o.group); }
+    /**
+     * rank: 2 when the referrer is of another class than the object, which leads out of a linked structure rather than along it;
+     * 1 for the next node of a hash map bucket, a short way to the map's table; 0 for another node of the same class;
+     * -1 for an object already on the chain, taken only when nothing else refers to the object.
+     */
+    record Found(int group, Parent parent, int rank) {
+        boolean better(Found o) { return o == null || rank > o.rank || (rank == o.rank && group < o.group); }
     }
 
     /** Class of each target of the coming pass, so a referrer of another class can be preferred. */
     LongMap<Long> targetClass = new LongMap<>();
+
+    /** For each target of the coming pass, the objects already on its chain: a referrer among them would lead round in a circle. */
+    LongMap<LongMap.Set> avoid = new LongMap<>();
+
+    /** A node of a hash map bucket: its next field leads, within a few steps, to the map's table. */
+    static boolean hashNode(String className) {
+        return className.contains("Hash") && (className.endsWith("$Node") || className.endsWith("$Entry") || className.endsWith("$TreeNode") || className.endsWith("$HashEntry"));
+    }
+
+    private int rank(long target, Parent p) {
+        LongMap.Set av = avoid.get(target);
+        if (av != null && av.contains(p.id())) return -1;
+        Long tc = targetClass.get(target);
+        if (tc == null || tc != p.classId()) return 2;
+        return "next".equals(p.field()) && hashNode(name(p.classId())) ? 1 : 0;
+    }
 
     /**
      * Finds a parent for each target and reads each object of fetch in full. For each class in links (class -> field index), every
@@ -456,9 +480,8 @@ final class Engine implements AutoCloseable {
 
         private void hit(long target, Parent p) {
             Found old = found.get(target);
-            if (old != null && old.other()) return;
-            Long tc = targetClass.get(target);
-            Found f = new Found(group, p, tc == null || tc != p.classId());
+            if (old != null && old.rank() == 2) return;
+            Found f = new Found(group, p, rank(target, p));
             if (f.better(old)) found.put(target, f);
         }
 

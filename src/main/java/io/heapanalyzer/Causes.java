@@ -43,7 +43,7 @@ final class Causes {
 
     static final class Group {
         final String kind, text;
-        String where;
+        String where, mapping;
         int statements, resultSets, queries, responses, copies, runs;
         long fetchSize = -1, rows = -1, bodyBytes;
         Group(String kind, String text) { this.kind = kind; this.text = text; }
@@ -51,10 +51,13 @@ final class Causes {
         int inMemory() { return Math.max(runs, copies); }
     }
 
-    Map<String, Object> build(String key, List<Target> items, Facts f) {
+    Map<String, Object> build(String key, List<Target> items, Facts f, List<String> frames) {
         long heap = e.heapBytes;
         List<Row> rows = rows(items);
+        double total = 0;
+        for (Target t : items) total += a.value(t);
         Map<String, Group> sql = new LinkedHashMap<>(), http = new LinkedHashMap<>();
+        Map<String, String> maps = new LinkedHashMap<>();
         List<Src> json = new ArrayList<>();
         long entities = -1;
         List<Text> texts = new ArrayList<>();
@@ -92,8 +95,11 @@ final class Causes {
                     default -> { }
                 }
             }
-            f.sql.forEach((q, w) -> sql.computeIfAbsent(q, k -> { Group g = new Group("SQL", k); g.where = w; return g; }));
-            f.sqlCopies.forEach((q, n) -> { Group g = sql.get(q); if (g != null) g.copies = n; });
+            // SQL an ORM keeps for its mapping (insert/update/select strings of an entity persister, a sequence) did not run as a query:
+            // it names the table and tells what will run for each record
+            f.sql.forEach((q, w) -> { if (mapping(w)) { maps.put(q, w); sql.remove(q); } });
+            f.sql.forEach((q, w) -> { if (!maps.containsKey(q)) sql.computeIfAbsent(q, k -> { Group g = new Group("SQL", k); g.where = w; return g; }); });
+            f.sqlCopies.forEach((q, n) -> { Group g = sql.get(q); if (g != null && !maps.containsKey(q)) g.copies = n; });
             f.urlCopies.forEach((u, n) -> {
                 Group g = http.computeIfAbsent(u, k -> { Group x = new Group("HTTP", k); x.where = f.urlWhere.get(k); return x; });
                 g.copies = n;
@@ -114,8 +120,133 @@ final class Causes {
         List<Row> big = rows.stream().filter(r -> significant(r, heap)).toList();
         if (selects.size() == 1 && big.size() == 1 && big.get(0).sql == null && key.startsWith("thread:")) big.get(0).sql = selects.get(0).text;
 
+        // what happens: the code that holds the held, what it handed the held to, the table and the statement that will run per record
+        Row held = null;
+        int at = -1;
+        for (Row r : big) {
+            if (r.where == null || !r.where.startsWith(LOCAL)) continue;
+            int i = frames == null ? -1 : frames.indexOf(r.where.substring(LOCAL.length()));
+            if (i >= 0 && !framework(frames.get(i))) { held = r; at = i; break; }
+        }
+        String op = frames == null ? null : operation(frames, at >= 0 ? at : appFrame(frames));
+        List<Map<String, Object>> flows = new ArrayList<>();
+        List<String> story = new ArrayList<>();
+        Set<String> tables = new LinkedHashSet<>();
+        String opSql = null, seq = null;
+        boolean seqEach = false;
+        for (Map.Entry<String, String> m : maps.entrySet()) {
+            String q = m.getKey(), verb = verb(q);
+            String t = table(q);
+            if (q.toLowerCase(Locale.ROOT).contains("nextval") || q.toLowerCase(Locale.ROOT).contains("next value for")) {
+                seq = q;
+                seqEach = m.getValue().endsWith("SequenceGenerator.sql");
+                continue;
+            }
+            if (t != null && (verb.equals("INSERT") || verb.equals("UPDATE") || verb.equals("DELETE"))) tables.add(t);
+            if (op != null && verb.equals(op) && opSql == null) opSql = q;
+        }
+        if (entities >= 1000 && tables.size() == 1) {
+            String table = tables.iterator().next();
+            Map<String, Object> fl = new LinkedHashMap<>();
+            fl.put("table", table);
+            fl.put("op", op);
+            fl.put("count", entities);
+            fl.put("bytes", (long) total);
+            fl.put("sql", opSql);
+            fl.put("how", "Hibernate oturumu");
+            if (seq != null && "INSERT".equals(op)) { fl.put("sequence", seq); if (seqEach) fl.put("round_trips", entities); }
+            // every statement the ORM keeps ready for this table: when it runs and how often it will run for the records held
+            List<Map<String, Object>> stmts = new ArrayList<>();
+            for (Map.Entry<String, String> m : maps.entrySet()) {
+                String q = m.getKey(), w = m.getValue(), t = table(q);
+                boolean isSeq = q.equals(seq);
+                if (!isSeq && t != null && !t.equalsIgnoreCase(table)) continue;
+                Map<String, Object> st = new LinkedHashMap<>();
+                st.put("sql", q);
+                st.put("role", role(w, q));
+                st.put("field", field(w));
+                // Hibernate builds the insert-generated select only when the entity has database generated columns, and runs it after every insert
+                boolean generated = "INSERT".equals(op) && String.valueOf(field(w)).toLowerCase(Locale.ROOT).contains("insertgenerated");
+                boolean each = op != null && (q.equals(opSql) || isSeq && seqEach && "INSERT".equals(op) || generated);
+                st.put("runs", each ? entities : null);
+                stmts.add(st);
+            }
+            stmts.sort(Comparator.comparing((Map<String, Object> s) -> s.get("runs") == null));
+            fl.put("statements", stmts);
+            // selects that run one by one for every record (the insert itself may go in JDBC batches)
+            long single = stmts.stream().filter(s -> s.get("runs") != null && "SELECT".equals(verb(String.valueOf(s.get("sql"))))).count();
+            if (single > 0) fl.put("round_trips", entities * single);
+            flows.add(fl);
+        } else {
+            // no ORM flow to hang them on: list them as sources, marked as mapping
+            for (Map.Entry<String, String> m : maps.entrySet()) {
+                Group g = new Group("SQL", m.getKey());
+                g.where = m.getValue();
+                g.mapping = role(m.getValue(), m.getKey());
+                sql.put(m.getKey(), g);
+            }
+        }
+        for (Group g : sql.values()) {
+            Row r = rows.stream().filter(x -> g.text.equals(x.sql)).findFirst().orElse(null);
+            if (r == null || r.count() < 1000) continue;
+            Map<String, Object> fl = new LinkedHashMap<>();
+            fl.put("table", table(g.text));
+            fl.put("op", verb(g.text));
+            fl.put("count", r.count());
+            fl.put("bytes", (long) r.bytes);
+            fl.put("sql", g.text);
+            fl.put("how", r.sqlSure ? "tablo adı eleman sınıfıyla eşleşti" : "thread'in yakınındaki tek sorgu");
+            if (g.fetchSize > 0) fl.put("round_trips", (r.count() + g.fetchSize - 1) / g.fetchSize);
+            flows.add(fl);
+        }
+        if (held != null) {
+            String frame = frames.get(at);
+            long cnt = held.count();
+            final Row d0 = held;
+            long twins = big.stream().filter(x -> x != d0 && d0.where.equals(x.where) && x.count() == cnt).count();
+            String el = held.element() == null ? "kayıt" : simple(held.element()) + " nesnesini";
+            StringBuilder s1 = new StringBuilder("`").append(method(frame)).append("` (").append(lineOf(frame)).append(") ")
+                    .append(cnt >= 0 ? n(cnt) + " " : "").append(el).append(" tek bir ").append(simple(held.cls)).append("'te tutuyor (~").append(Fmt.bytes((long) held.bytes)).append(")");
+            List<String> calls = callees(frames, at);
+            if (!calls.isEmpty()) s1.append(" ve bu satırda listeyi `").append(methodName(calls.get(0))).append("` çağrısına vermiş durumda");
+            s1.append('.');
+            if (twins > 0) s1.append(" Aynı metotta aynı boyutta ").append(twins + 1).append(" ayrı liste var; biri diğerinin kopyası olabilir.");
+            story.add(s1.toString());
+            if (calls.size() > 1) {
+                StringBuilder s2 = new StringBuilder("Çağrı yolu: ");
+                for (int i = 0; i < calls.size(); i++) s2.append(i > 0 ? " → " : "").append('`').append(shortCall(calls.get(i))).append('`');
+                boolean flush = calls.stream().anyMatch(c -> c.contains(".flush(") || c.contains("onFlush("));
+                story.add(s2.append(flush ? ". Kayıtların tamamı tek bir Hibernate oturumuna verilip tek seferde flush ediliyor." : ".").toString());
+            }
+            String caller = callerOf(frames, at);
+            if (caller != null) story.add("Bu metodu `" + shortCall(caller) + "` çağırıyor" + (f != null && f.step != null ? " (step `" + f.step + "`)" : "") + ".");
+        }
+        if (!flows.isEmpty() && "Hibernate oturumu".equals(flows.get(0).get("how"))) {
+            Map<String, Object> fl = flows.get(0);
+            String opText = switch (String.valueOf(fl.get("op"))) {
+                case "INSERT" -> "eklenecek"; case "UPDATE" -> "güncellenecek"; case "DELETE" -> "silinecek"; case "SELECT" -> "okunan"; default -> "yönetilen";
+            };
+            final long ents = entities;
+            long same = big.stream().filter(r -> r.count() > 0 && Math.abs(r.count() - ents) <= ents / 100).count();
+            story.add("Hibernate oturumu `" + fl.get("table") + "` tablosuna " + opText + " " + n(entities) + " entity tutuyor"
+                    + (same >= 2 ? "; aynı kayıtlara bellekte " + same + " ayrı yapıdan referans var (liste, oturumun entity kayıtları, id haritası…)" : "") + ".");
+            if (fl.get("round_trips") != null) {
+                List<String> each = new ArrayList<>();
+                for (Map<String, Object> s : list(fl.get("statements")))
+                    if (s.get("runs") != null && "SELECT".equals(verb(String.valueOf(s.get("sql"))))) each.add("`" + shortText(String.valueOf(s.get("sql"))) + "`");
+                boolean gen = list(fl.get("statements")).stream().anyMatch(s -> s.get("runs") != null && String.valueOf(s.get("field")).toLowerCase(Locale.ROOT).contains("insertgenerated"));
+                story.add("Her yeni kayıt için tek tek " + String.join(" ve ", each) + " çalışıyor: ~" + n((Long) fl.get("round_trips")) + " ayrı veritabanı gidişi."
+                        + (fl.get("sequence") != null ? " Sequence için pooled optimizer / allocationSize kullanılabilir." : "")
+                        + (gen ? " Insert'ten sonraki SELECT, veritabanında üretilen sütunlar (@Generated, trigger) yüzünden çalışıyor; bu sütunlar gerekmiyorsa kaldırılabilir." : ""));
+            }
+            story.add("Öneri: kayıtları parça parça (ör. 1.000'erlik) işleyin ve her parçadan sonra `flush()` + `clear()` yapın; ya da `StatelessSession` / JDBC batch kullanın. Böylece bellekte hep yalnızca bir parça kalır.");
+        } else if (held != null && held.sql == null) {
+            story.add("Listeyi dolduran kod artık stack'te değil: dolum bu satırdan önce bitmiş ve verinin okunduğu sorgu ya da dosya bellekte kalmamış.");
+        }
+
         List<String> find = new ArrayList<>();
-        for (Row r : big) find.add(rowFinding(r, key, sql.get(r.sql)));
+        // the story already tells about the data the thread holds; the findings keep what it does not
+        if (story.isEmpty()) for (Row r : big) find.add(rowFinding(r, key, sql.get(r.sql)));
         for (Group g : sql.values()) {
             String q = shortText(g.text);
             if (g.runs >= 2 || g.copies >= 3)
@@ -136,7 +267,7 @@ final class Causes {
             find.add(where(s.where) + ": " + n(s.rows) + " elemanlı JSON ağacı (" + simple(s.cls) + ") tek seferde belleğe alınmış; büyük yanıtlar akış halinde (JsonParser) okunmalı.");
         for (Text t : texts) if (t.bytes() >= 10L << 20)
             find.add(where(t.where()) + ": ~" + Fmt.bytes(t.bytes()) + " büyüklüğünde tek bir " + t.kind() + " metni bellekte.");
-        if (entities >= 10_000)
+        if (entities >= 10_000 && story.isEmpty())
             find.add("Hibernate/JPA oturumunda " + n(entities) + " entity yönetiliyor: toplu işlemde düzenli flush()/clear() yapılmıyor ya da StatelessSession kullanılmamış.");
         Map<String, Long> batch = f == null ? null : f.batch;
         if (batch != null) {
@@ -148,6 +279,8 @@ final class Causes {
         }
 
         Map<String, Object> m = new LinkedHashMap<>();
+        m.put("story", story);
+        m.put("flows", flows);
         m.put("findings", find);
         List<Map<String, Object>> data = new ArrayList<>();
         for (Row r : rows) {
@@ -195,6 +328,7 @@ final class Causes {
         d.put("kind", g.kind);
         d.put("text", g.text);
         d.put("where", g.where);
+        if (g.mapping != null) d.put("mapping", g.mapping);
         d.put("statements", g.statements);
         d.put("result_sets", g.resultSets);
         d.put("queries", g.queries);
@@ -306,7 +440,7 @@ final class Causes {
     private static final Pattern PRIMITIVE_ARRAY = Pattern.compile("(boolean|char|byte|short|int|long|float|double)(\\[\\])+");
 
     /** Part of a collection's own structure: its object array or its nodes. A primitive array is data. */
-    private static boolean internal(String n) {
+    static boolean internal(String n) {
         return n.endsWith("[]") && !PRIMITIVE_ARRAY.matcher(n).matches() || n.startsWith("java.util.") && n.contains("$");
     }
 
@@ -378,4 +512,122 @@ final class Causes {
     }
 
     private static String n(long v) { return Fmt.count(v); }
+
+    // ---------------------------------------------------------------- the thread's stack
+
+    static final String LOCAL = "Yerel değişken: ";
+    private static final Pattern MAPPING = Pattern.compile("(Persister|Generator|Loader|Optimizer)\\.\\w*(sql|Sql|SQL)\\w*(\\[\\])?\\s*$");
+    private static final String[] FRAMEWORK = {"java.", "javax.", "jakarta.", "jdk.", "sun.", "com.sun.", "org.hibernate.", "org.springframework.", "org.apache.",
+            "oracle.jdbc.", "com.zaxxer.", "org.postgresql.", "com.mysql.", "com.fasterxml.", "net.sf.ehcache.", "org.aspectj.", "io.netty.", "org.eclipse.", "com.ibm."};
+
+    /** SQL an ORM keeps for its mapping, not a query that ran. */
+    static boolean mapping(String where) { return where != null && MAPPING.matcher(where).find(); }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> list(Object o) { return o instanceof List<?> l ? (List<Map<String, Object>>) l : List.of(); }
+
+    /** The persister / generator field that keeps a mapping statement, e.g. {@code sqlInsertStrings}. */
+    static String field(String where) {
+        if (where == null) return null;
+        String w = where.strip();
+        int i = Math.max(w.lastIndexOf('·'), w.lastIndexOf(' '));
+        return w.substring(i + 1).replace("[]", "");
+    }
+
+    /** When the ORM runs a mapping statement, in words. */
+    static String role(String where, String sql) {
+        String f = field(where), s = f == null ? "" : f.substring(f.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+        String l = sql.toLowerCase(Locale.ROOT);
+        if (l.contains("nextval") || l.contains("next value for")) return "Her yeni kayıt için id (sequence)";
+        if (s.contains("insertgenerated")) return "Insert'ten sonra veritabanının ürettiği değerleri okur";
+        if (s.contains("insert")) return "Her yeni kayıt için ekleme";
+        if (s.contains("update")) return "Değişen her kayıt için güncelleme";
+        if (s.contains("delete")) return "Silinen her kayıt için";
+        if (s.contains("snapshot")) return "Kaydın veritabanındaki halini okur (değişiklik/kopya kontrolü)";
+        if (s.contains("version")) return "Sürüm (optimistic lock) kontrolü";
+        if (s.contains("lock")) return "Kaydı kilitlemek için";
+        if (f != null && f.contains("Loader")) return "Kayıt ya da koleksiyon yüklenirken";
+        return switch (verb(sql)) {
+            case "SELECT" -> "Kayıt okunurken"; case "INSERT" -> "Ekleme"; case "UPDATE" -> "Güncelleme"; case "DELETE" -> "Silme"; default -> "Hibernate eşlemesi";
+        };
+    }
+
+    static boolean framework(String frame) {
+        if (frame.contains("$Proxy") || frame.contains("$$")) return true;
+        for (String p : FRAMEWORK) if (frame.startsWith(p)) return true;
+        return false;
+    }
+
+    private static int appFrame(List<String> frames) {
+        for (int i = 0; i < frames.size(); i++) if (!framework(frames.get(i))) return i;
+        return -1;
+    }
+
+    /** INSERT, UPDATE, DELETE or SELECT, from the names of the methods the frame called; null when they do not tell. */
+    static String operation(List<String> frames, int from) {
+        if (from <= 0) return null;
+        for (int i = from - 1; i >= 0; i--) {
+            String m = methodName(frames.get(i)).toLowerCase(Locale.ROOT);
+            if (m.matches("(create|save|persist|insert|add).*")) return "INSERT";
+            if (m.matches("(update|merge|saveorupdate).*")) return "UPDATE";
+            if (m.matches("(delete|remove).*")) return "DELETE";
+            if (m.matches("(list|find|load|query|select|scroll|iterate|read|fetch|get(result|all)).*")) return "SELECT";
+        }
+        return null;
+    }
+
+    /** The calls the frame made, from the nearest on, up to and including the first framework method that is not a proxy. */
+    private static List<String> callees(List<String> frames, int at) {
+        List<String> out = new ArrayList<>();
+        for (int i = at - 1; i >= 0 && out.size() < 8; i--) {
+            String fr = frames.get(i);
+            if (fr.startsWith("jdk.internal.reflect") || fr.startsWith("sun.reflect") || fr.startsWith("java.lang.reflect")) continue;
+            out.add(fr);
+            if (framework(fr) && !fr.contains("$Proxy") && !fr.contains("$$")) break;
+        }
+        return out;
+    }
+
+    private static String callerOf(List<String> frames, int at) {
+        for (int i = at + 1; i < frames.size(); i++) if (!frames.get(i).contains("$Proxy") && !frames.get(i).contains("$$")) return framework(frames.get(i)) ? null : frames.get(i);
+        return null;
+    }
+
+    /** pkg.Class.method(File.java:12) -> Class.method */
+    static String method(String frame) {
+        String f = frame.contains("(") ? frame.substring(0, frame.indexOf('(')) : frame;
+        int m = f.lastIndexOf('.');
+        String cls = m > 0 ? f.substring(0, m) : f;
+        return simple(cls) + (m > 0 ? f.substring(m) : "");
+    }
+
+    static String methodName(String frame) {
+        String f = frame.contains("(") ? frame.substring(0, frame.indexOf('(')) : frame;
+        return f.substring(f.lastIndexOf('.') + 1);
+    }
+
+    /** File.java:12, or the frame when it has none. */
+    static String lineOf(String frame) {
+        int a = frame.indexOf('('), b = frame.lastIndexOf(')');
+        return a >= 0 && b > a ? frame.substring(a + 1, b) : frame;
+    }
+
+    /** Class.method:12 */
+    static String shortCall(String frame) {
+        String l = lineOf(frame);
+        int c = l.lastIndexOf(':');
+        return method(frame) + (c >= 0 ? ":" + l.substring(c + 1) : "");
+    }
+
+    private static String verb(String q) {
+        String t = q.stripLeading();
+        int sp = t.indexOf(' ');
+        return (sp > 0 ? t.substring(0, sp) : t).toUpperCase(Locale.ROOT);
+    }
+
+    /** The first table a statement names. */
+    static String table(String q) {
+        Matcher m = TABLE.matcher(q);
+        return m.find() ? m.group(1).replaceAll("[\"`\\[\\]]", "") : null;
+    }
 }
