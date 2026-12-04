@@ -21,7 +21,7 @@ import java.util.*;
 import java.util.regex.Matcher;
 
 /** Pages: dumps (inbox), upload, server files, analyses, help, one analysis; actions start, stop, delete and the chunked upload. */
-@WebServlet(urlPatterns = {"", "/analyze", "/a/*", "/upload/*", "/browse", "/analyses", "/help", "/settings", "/remote/*", "/inbox/delete"})
+@WebServlet(urlPatterns = {"", "/analyze", "/a/*", "/upload/*", "/browse", "/analyses", "/help", "/settings", "/settings/*", "/remote/*", "/inbox/delete"})
 public class Web extends HttpServlet {
 
     @WebListener
@@ -46,8 +46,6 @@ public class Web extends HttpServlet {
     }
     private static final String I_UPLOAD = "M12 15V4M7 9l5-5 5 5M4 20h16";
     private static final String I_FOLDER = "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
-    /** The portal's Heap Analyzer icon: a chip. */
-    private static final String I_CHIP = "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4";
     private static final String I_LIST ="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01";
     private static final String I_GEAR = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z";
     private static final String I_FILE = "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5";
@@ -66,7 +64,7 @@ public class Web extends HttpServlet {
             case "/browse" -> { String d = req.getParameter("dir"); res.sendRedirect(req.getContextPath() + "/?al=sunucu" + (d == null ? "" : "&dir=" + url(d)) + "#ekle"); return; }
             case "/help" -> { res.sendRedirect(req.getContextPath() + "/settings"); return; }
             case "/analyses" -> { html(res, analyses(req)); return; }
-            case "/settings" -> { html(res, settings(req)); return; }
+            case "/settings" -> { html(res, settings(req, null, null, null, null)); return; }
             case "/upload/status" -> {
                 try { json(res, 200, Uploads.status(req.getParameter("name"), longParam(req, "size"))); }
                 catch (Uploads.Bad e) { json(res, e.status, Map.of("error", e.getMessage())); }
@@ -146,6 +144,30 @@ public class Web extends HttpServlet {
                 }
                 return;
             }
+            case "/settings" -> {
+                Map<String, String> form = new LinkedHashMap<>();
+                for (String k : Settings.EDITABLE) if (req.getParameter(k) != null) form.put(k, req.getParameter(k));
+                try {
+                    Settings.save(form);
+                    Jobs.prepare();
+                    res.sendRedirect(ctx + "/settings?kaydedildi=1#ayarlar");
+                } catch (Settings.Bad e) {
+                    res.setStatus(400);
+                    html(res, settings(req, e.getMessage(), form, null, null));
+                }
+                return;
+            }
+            case "/settings/ai" -> {
+                String text = req.getParameter("config"), model = req.getParameter("model");
+                String bad = Ai.problem(text, model);
+                if (bad == null) {
+                    try { Ai.save(text, model); Ai.forget(); } catch (IOException | RuntimeException e) { bad = "Kaydedilemedi: " + e.getMessage(); }
+                }
+                if (bad == null) { res.sendRedirect(ctx + "/settings?ai=1#ai"); return; }
+                res.setStatus(400);
+                html(res, settings(req, null, null, bad, text));
+                return;
+            }
             case "/remote/cancel" -> { Remote.cancel(req.getParameter("id")); res.sendRedirect(ctx + "/?al=uzak#ekle"); return; }
             case "/upload/cancel" -> {
                 Uploads.cancel(req.getParameter("name"), longParam(req, "size"));
@@ -160,7 +182,15 @@ public class Web extends HttpServlet {
             if (parts.length == 2 && Jobs.validId(parts[0])) {
                 switch (parts[1]) {
                     case "stop" -> { Jobs.stop(parts[0]); res.sendRedirect(ctx + "/a/" + parts[0]); return; }
-                    case "delete" -> { Jobs.delete(parts[0]); res.sendRedirect(ctx + "/analyses"); return; }
+                    case "delete" -> { Ai.stop(parts[0]); Jobs.delete(parts[0]); res.sendRedirect(ctx + "/analyses"); return; }
+                    case "ai", "ai-ask" -> {
+                        boolean privacy = req.getParameter("privacy") != null;
+                        String bad = parts[1].equals("ai") ? Ai.start(parts[0], req.getParameter("model"), privacy)
+                                : Ai.followUp(parts[0], req.getParameter("question"), req.getParameter("model"), privacy);
+                        res.sendRedirect(ctx + "/a/" + parts[0] + (bad == null ? "" : "?ai_hata=" + url(bad)) + "#ai");
+                        return;
+                    }
+                    case "ai-stop" -> { Ai.stop(parts[0]); res.sendRedirect(ctx + "/a/" + parts[0] + "#ai"); return; }
                     default -> { }
                 }
             }
@@ -216,9 +246,9 @@ public class Web extends HttpServlet {
         nav.append(navItem(ctx, "/settings", I_GEAR, "Uygulama Ayarları", active, ""));
         return "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                 + (refresh > 0 ? "<meta http-equiv=\"refresh\" content=\"" + refresh + "\">" : "")
-                + "<title>" + esc(title) + " · Heap Analyzer</title><link rel=\"stylesheet\" href=\"" + ctx + "/static/app.css?v=" + ASSETS + "\">"
+                + "<title>" + esc(title) + " · Heap Dump Analyzer</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"" + ctx + "/static/logo.svg?v=" + ASSETS + "\"><link rel=\"stylesheet\" href=\"" + ctx + "/static/app.css?v=" + ASSETS + "\">"
                 + "<script src=\"" + ctx + "/static/app.js?v=" + ASSETS + "\" defer></script></head><body data-ctx=\"" + ctx + "\"" + (refresh < 0 ? " data-refresh=\"" + -refresh + "\"" : "") + ">"
-                + "<header><div class=\"bar\"><a class=\"brand\" href=\"" + ctx + "/\"><span class=\"logo\">" + icon(I_CHIP) + "</span><span class=\"name\">Heap Analyzer</span></a>"
+                + "<header><div class=\"bar\"><a class=\"brand\" href=\"" + ctx + "/\"><img class=\"logo\" src=\"" + ctx + "/static/logo.svg?v=" + ASSETS + "\" alt=\"\" width=\"44\" height=\"44\"><span class=\"name\"><span class=\"n1\">Heap Dump</span><span class=\"n2\">Analyzer</span></span></a>"
                 + "<span class=\"htag\">JVM · BELLEK</span>"
                 + "<nav aria-label=\"Ana menü\">" + nav + "</nav></div></header><main>"
                 + body + "</main></body></html>";
@@ -493,19 +523,24 @@ public class Web extends HttpServlet {
 
     // ---------------------------------------------------------------- application settings
 
-    private String settings(HttpServletRequest req) {
-        String in = Jobs.inbox().toString();
+    private String settings(HttpServletRequest req, String error, Map<String, String> form, String aiError, String aiText) {
+        String ctx = esc(req.getContextPath());
         long free = Uploads.free();
         StringBuilder b = new StringBuilder("<h1>Uygulama Ayarları</h1>");
-        b.append("<section class=\"card\" id=\"ayarlar\"><h2>Ayarlar</h2><p class=\"muted\">Değiştirmek için instance'ın <code>bin/setenv.sh</code> dosyası düzenlenip Tomcat yeniden başlatılır.</p><div class=\"scroll\"><table class=\"settings\"><tbody>")
-                .append(setting("HEAP_ANALYZER_INBOX", in, "Dump'ların kaydedildiği klasör: yüklenen ve başka sunucudan çekilen dosyalar buraya gelir; verilmezse JVM'in çalıştığı klasörde dumps" + (free >= 0 ? " · boş alan " + bytes(free) : "")))
-                .append(setting("HEAP_ANALYZER_ROOTS", joinRoots(), "Sunucudan Al sekmesinin açabildiği klasörler; verilmezse dump klasörü. root'a ait klasörler açılmaz"))
-                .append(setting("HEAP_ANALYZER_DUMP_DAYS", String.valueOf(Jobs.dumpDays()), "Dump klasöründeki dosyaların silinmeden önce kaldığı gün; 0 silmez. Diğer klasörlerdeki dosyalara dokunulmaz"))
-                .append(setting("HEAP_ANALYZER_RESULT_DAYS", String.valueOf(Jobs.resultDays()), "Analiz sonuçlarının saklandığı gün; 0 silmez"))
-                .append(setting("HEAP_ANALYZER_DATA", Jobs.data().toString(), "Analiz sonuçları ve başka sunucuların SSH anahtarları (known_hosts)"))
-                .append(setting("HEAP_ANALYZER_XMX", Jobs.xmx(), "Analiz JVM'inin heap'i"))
-                .append(setting("HEAP_ANALYZER_THREADS", String.valueOf(Jobs.readers()), "Paralel okuyucu thread sayısı"))
-                .append("</tbody></table></div></section>");
+        b.append("<section class=\"card\" id=\"ayarlar\"><h2>Ayarlar</h2><p class=\"muted\">Değişiklikler online olarak değiştirilir, restart gerekli değildir.</p>");
+        if (error != null) b.append("<div class=\"error\">").append(esc(error)).append("</div>");
+        else if (req.getParameter("kaydedildi") != null) b.append("<div class=\"saved\">Ayarlar kaydedildi ve geçerli.</div>");
+        b.append("<form method=\"post\" action=\"").append(ctx).append("/settings\"><div class=\"scroll\"><table class=\"settings\"><thead><tr><th>Ayar</th><th>Değer</th><th class=\"hide-sm\">Açıklama</th></tr></thead><tbody>")
+                .append(setting(form, "HEAP_ANALYZER_INBOX", Jobs.inbox().toString(), "Dump'ların kaydedildiği klasör: yüklenen ve başka sunucudan çekilen dosyalar buraya gelir; yoksa oluşturulur. Varsayılan: JVM'in çalıştığı klasörde dumps" + (free >= 0 ? " · boş alan " + bytes(free) : "")))
+                .append(setting(form, "HEAP_ANALYZER_ROOTS", joinRoots(), "Sunucudan Al sekmesinin açabildiği klasörler, : ya da , ile ayrılır; verilmezse dump klasörü. root'a ait klasörler açılmaz"))
+                .append(setting(form, "HEAP_ANALYZER_DUMP_DAYS", String.valueOf(Jobs.dumpDays()), "Dump klasöründeki dosyaların silinmeden önce kaldığı gün; 0 silmez. Diğer klasörlerdeki dosyalara dokunulmaz"))
+                .append(setting(form, "HEAP_ANALYZER_RESULT_DAYS", String.valueOf(Jobs.resultDays()), "Analiz sonuçlarının saklandığı gün; 0 silmez"))
+                .append(setting(form, "HEAP_ANALYZER_DATA", Jobs.data().toString(), "Analiz sonuçları ve başka sunucuların SSH anahtarları (known_hosts). Değişince eski klasördeki analizler taşınmaz, listede görünmez"))
+                .append(setting(form, "HEAP_ANALYZER_XMX", Jobs.xmx(), "Analiz JVM'inin heap'i (2g, 8g, 4096m); sonraki analizden itibaren"))
+                .append(setting(form, "HEAP_ANALYZER_THREADS", String.valueOf(Jobs.readers()), "Paralel okuyucu thread sayısı; sonraki analizden itibaren"))
+                .append(setting(form, "HEAP_ANALYZER_OPENCODE", Objects.requireNonNullElse(Ai.binary(), "bulunamadı"), "AI analizi için opencode programının tam yolu; verilmezse PATH ve ~/.local/bin aranır"))
+                .append("</tbody></table></div><div class=\"acts\"><button type=\"submit\">Kaydet</button><a class=\"button secondary\" href=\"").append(ctx).append("/settings#ayarlar\">Vazgeç</a></div></form></section>");
+        b.append(aiSettings(ctx, req, aiError, aiText));
         b.append("<section class=\"card\" id=\"sinirlar\"><h2>Sınırlar</h2><ul>")
                 .append("<li>JDK 17+ HotSpot, sıkıştırılmamış <code>.hprof</code>.</li>")
                 .append("<li>Tutulan bellek tahminidir (4 seviye örnekleme); tam retained size değildir.</li>")
@@ -516,8 +551,47 @@ public class Web extends HttpServlet {
         return page(req, "/settings", "Uygulama Ayarları", b.toString(), 0);
     }
 
-    private static String setting(String k, String v, String what) {
-        return "<tr><td><code>" + esc(k) + "</code></td><td><code>" + esc(v) + "</code></td><td class=\"muted hide-sm\">" + esc(what) + "</td></tr>";
+    /** opencode: the default model, chosen from what opencode lists, and its configuration as JSON. */
+    private static String aiSettings(String ctx, HttpServletRequest req, String error, String textIn) {
+        String chosen = Ai.model(), version = Ai.version();
+        Map<String, List<String>> models = Ai.models();
+        StringBuilder b = new StringBuilder("<section class=\"card\" id=\"ai\"><h2>AI (opencode)</h2><p class=\"muted\">Analiz sayfasındaki AI analizini opencode yazar; "
+                + "modele analizin rakamları ve bulguları gider, dump dosyası gitmez. Değişiklikler hemen geçerlidir.</p>");
+        if (error != null) b.append("<div class=\"error\">").append(esc(error)).append("</div>");
+        else if (req.getParameter("ai") != null) b.append("<div class=\"saved\">AI ayarları kaydedildi.</div>");
+        b.append("<p class=\"small\">").append(version != null ? "opencode <code>" + esc(version) + "</code> kurulu: <code>" + esc(Ai.binary()) + "</code>"
+                : "<span class=\"tag bad\">opencode bulunamadı</span> Kurmak için: <code>npm install -g opencode-ai</code>, ya da yukarıda <code>HEAP_ANALYZER_OPENCODE</code> ile yolunu verin.").append("</p>");
+        b.append("<form method=\"post\" action=\"").append(ctx).append("/settings/ai\" class=\"ai-form\"><label>Varsayılan model <select name=\"model\"><option value=\"\">")
+                .append(chosen.isEmpty() ? "Seçilmedi" : "Yapılandırmadaki model (" + esc(chosen) + ")").append("</option>");
+        for (Map.Entry<String, List<String>> g : models.entrySet()) {
+            b.append("<optgroup label=\"").append(esc(g.getKey())).append("\">");
+            for (String n : g.getValue()) b.append("<option value=\"").append(esc(n)).append("\"").append(n.equals(chosen) ? " selected" : "").append(">").append(esc(n)).append("</option>");
+            b.append("</optgroup>");
+        }
+        b.append("</select></label><label>Yapılandırma (JSON) <textarea name=\"config\" rows=\"12\" spellcheck=\"false\">").append(esc(textIn != null ? textIn : Ai.configText())).append("</textarea></label>")
+                .append("<p class=\"muted small\">Modeller bu sunucuda bağlı sağlayıcılarınkidir (<code>opencode auth login</code>). Seçilen model yapılandırmanın <code>model</code> anahtarına yazılır. ")
+                .append("Yapılandırma her çalıştırmada <code>OPENCODE_CONFIG_CONTENT</code> ile verilir; eksik anahtarlar <code>OPENCODE_CONFIG</code> dosyasından ve <code>~/.config/opencode</code>'dan gelir. ")
+                .append("Dosya: <code>").append(esc(Ai.file().toString())).append("</code></p>")
+                .append("<div class=\"acts\"><button type=\"submit\">AI ayarlarını kaydet</button></div></form></section>");
+        return b.toString();
+    }
+
+    /** One row: an input when the setting can be changed online (form == null: read-only), with where its value comes from. */
+    private static String setting(Map<String, String> form, String k, String effective, String what) {
+        boolean editable = Settings.EDITABLE.contains(k);
+        String src = Settings.source(k);
+        String from = switch (src) { case "file" -> "ayar dosyasından"; case "env" -> "ortam değişkeninden"; default -> "varsayılan"; };
+        StringBuilder td = new StringBuilder();
+        if (editable) {
+            String saved = Settings.saved(k);
+            String val = form != null && form.containsKey(k) ? form.get(k) : saved == null ? "" : saved;
+            td.append("<input class=\"setting\" name=\"").append(esc(k)).append("\" value=\"").append(esc(val)).append("\" placeholder=\"").append(esc(effective))
+                    .append("\" aria-label=\"").append(esc(k)).append("\" autocomplete=\"off\" spellcheck=\"false\">");
+            td.append("<div class=\"small muted\">Geçerli: <code>").append(esc(effective)).append("</code> · ").append(from).append("</div>");
+        } else {
+            td.append("<code>").append(esc(effective)).append("</code><div class=\"small muted\">").append(from).append("</div>");
+        }
+        return "<tr><td><code>" + esc(k) + "</code></td><td>" + td + "</td><td class=\"muted hide-sm\">" + esc(what) + "</td></tr>";
     }
 
     private static String joinRoots() {
@@ -558,7 +632,104 @@ public class Web extends HttpServlet {
         if ("failed".equals(st)) b.append("<div class=\"error\">").append(esc(pr == null ? "Analiz başarısız." : str(pr.get("error")))).append("</div>");
         if ("interrupted".equals(st)) b.append("<div class=\"error\">Analiz yarıda kaldı (uygulama yeniden başlamış olabilir). Dosyayı yeniden analiz edin.</div>");
         if (r != null) b.append(result(r));
-        return page(req, "/analyses", file, b.toString(), live ? 3 : 0);
+        if (r != null && !Boolean.TRUE.equals(r.get("partial"))) b.append(aiSection(ctx, req, id));
+        return page(req, "/analyses", file, b.toString(), live ? 3 : Ai.running(id) ? -5 : 0);
+    }
+
+    /** The AI analysis: the chosen model reads the figures and findings of this analysis and answers; the answer is kept with it. */
+    private static String aiSection(String ctx, HttpServletRequest req, String id) {
+        String model = Ai.model(), base = ctx + "/a/" + esc(id);
+        Map<String, Object> op = Ai.opinion(id);
+        StringBuilder b = new StringBuilder("<h2 id=\"ai\">AI analizi</h2><section class=\"card ai\">");
+        if (req.getParameter("ai_hata") != null) b.append("<div class=\"error\">").append(esc(req.getParameter("ai_hata"))).append("</div>");
+        if (Ai.running(id)) {
+            b.append("<div class=\"row\"><span><span class=\"spin\" aria-hidden=\"true\"></span> <code>").append(esc(Ai.runningModel(id)))
+                    .append("</code> analizi okuyor. Bu birkaç dakika sürebilir; sayfa 5 saniyede bir yenilenir.</span><form method=\"post\" action=\"").append(base)
+                    .append("/ai-stop\"><button class=\"danger\">Durdur</button></form></div>");
+        } else {
+            if (Ai.failure(id) != null) b.append("<div class=\"error\">").append(esc(Ai.failure(id))).append("</div>");
+            if (Ai.failureDetail(id) != null) b.append("<details class=\"sec\"><summary>opencode ne dedi?</summary><pre class=\"stack\">").append(esc(Ai.failureDetail(id))).append("</pre></details>");
+            if (Ai.binary() == null) b.append("<p class=\"muted\">opencode bu sunucuda bulunamadı. <a href=\"").append(ctx).append("/settings#ai\">Uygulama Ayarları → AI</a></p>");
+            else if (model.isEmpty()) b.append("<p class=\"muted\">Önce <a href=\"").append(ctx).append("/settings#ai\">Uygulama Ayarları → AI</a> bölümünden bir model seçin.</p>");
+            else b.append("<form method=\"post\" action=\"").append(base).append("/ai\" class=\"ai-ask\">").append(modelSelect(model))
+                    .append(privacyBox()).append("<button>").append(op == null ? "AI'a sor" : "Yeniden sor").append("</button></form>")
+                    .append("<p class=\"muted small\">Modele yalnızca bu analizin rakamları ve bulguları gider, dump dosyası gitmez. Gizlilik; IP, e-posta, kart, TC kimlik no, IBAN ve parolaları maskeler.</p>");
+        }
+        if (op != null) {
+            b.append(answer(str(op.get("model")), num(op.get("created")), str(op.get("text"))));
+            for (Map<String, Object> f : list(op.get("followups")))
+                b.append("<div class=\"ai-q\"><span class=\"tag info\">Soru</span> ").append(esc(str(f.get("question")))).append("</div>")
+                        .append(answer(str(f.get("model")), num(f.get("created")), str(f.get("answer"))));
+            if (!Ai.running(id) && !model.isEmpty() && Ai.binary() != null)
+                b.append("<form method=\"post\" action=\"").append(base).append("/ai-ask\" class=\"ai-follow\"><label>Ek soru <textarea name=\"question\" rows=\"3\" maxlength=\"2000\" required></textarea></label><div class=\"ai-ask\">")
+                        .append(modelSelect(model)).append(privacyBox()).append("<button>Sor</button></div></form><p class=\"muted small\">Analiz ve önceki yanıtlar sorunuzla birlikte metin olarak gider.</p>");
+            if (op.get("prompt") instanceof String asked && !asked.isEmpty())
+                b.append("<details class=\"sec\"><summary>Modele gönderilen soru (").append(count(asked.length())).append(" karakter)</summary><pre class=\"stack\">").append(esc(asked)).append("</pre></details>");
+        } else if (!model.isEmpty() && Ai.binary() != null) {
+            Map<String, Object> r = Jobs.json(Jobs.dir(id).resolve("result.json"));
+            if (r != null) {
+                String p = Ai.prompt(r, true);
+                b.append("<details class=\"sec\"><summary>Modele gidecek soru (").append(count(p.length())).append(" karakter, gizlilik açık)</summary><pre class=\"stack\">").append(esc(p)).append("</pre></details>");
+            }
+        }
+        return b.append("</section>").toString();
+    }
+
+    private static String modelSelect(String def) {
+        StringBuilder b = new StringBuilder("<label>Model <select name=\"model\"><option value=\"").append(esc(def)).append("\" selected>").append(esc(def)).append(" (varsayılan)</option>");
+        for (Map.Entry<String, List<String>> g : Ai.models().entrySet()) {
+            b.append("<optgroup label=\"").append(esc(g.getKey())).append("\">");
+            for (String n : g.getValue()) if (!n.equals(def)) b.append("<option value=\"").append(esc(n)).append("\">").append(esc(n)).append("</option>");
+            b.append("</optgroup>");
+        }
+        return b.append("</select></label>").toString();
+    }
+
+    private static String privacyBox() { return "<label class=\"check\"><input type=\"checkbox\" name=\"privacy\" value=\"1\" checked> Gizlilik</label>"; }
+
+    private static String answer(String model, long created, String text) {
+        return "<div class=\"ai-meta muted small\"><code>" + esc(model) + "</code> · " + (created > 0 ? TIME.format(Instant.ofEpochMilli(created)) : "") + "</div><div class=\"ai-answer\">" + md(text) + "</div>";
+    }
+
+    /** A small, safe subset of Markdown: headings, lists, code blocks, inline code and bold. Everything is escaped first. */
+    static String md(String text) {
+        StringBuilder b = new StringBuilder();
+        String list = null;
+        boolean code = false, para = false;
+        for (String line : text.replace("\r", "").split("\n", -1)) {
+            String t = line.strip();
+            if (t.startsWith("```")) {
+                if (list != null) { b.append("</").append(list).append(">"); list = null; }
+                if (para) { b.append("</p>"); para = false; }
+                b.append(code ? "</pre>" : "<pre class=\"sql\">");
+                code = !code;
+                continue;
+            }
+            if (code) { b.append(esc(line)).append('\n'); continue; }
+            Matcher h = java.util.regex.Pattern.compile("^#{1,6}\\s+(.*)").matcher(t);
+            Matcher ul = java.util.regex.Pattern.compile("^[-*+]\\s+(.*)").matcher(t);
+            Matcher ol = java.util.regex.Pattern.compile("^\\d+[.)]\\s+(.*)").matcher(t);
+            String kind = ul.matches() ? "ul" : ol.matches() ? "ol" : null;
+            if (list != null && !list.equals(kind)) { b.append("</").append(list).append(">"); list = null; }
+            if (t.isEmpty() || h.matches() || kind != null || t.matches("^[-*_]{3,}$")) { if (para) { b.append("</p>"); para = false; } }
+            if (t.isEmpty() || t.matches("^[-*_]{3,}$")) continue;
+            if (h.matches()) { b.append("<h4>").append(inline(h.group(1))).append("</h4>"); continue; }
+            if (kind != null) {
+                if (list == null) { b.append("<").append(kind).append(">"); list = kind; }
+                b.append("<li>").append(inline((kind.equals("ul") ? ul : ol).group(1))).append("</li>");
+                continue;
+            }
+            b.append(para ? "<br>" : "<p>").append(inline(t));
+            para = true;
+        }
+        if (code) b.append("</pre>");
+        if (list != null) b.append("</").append(list).append(">");
+        if (para) b.append("</p>");
+        return b.toString();
+    }
+
+    private static String inline(String s) {
+        return esc(s).replaceAll("`([^`]+)`", "<code>$1</code>").replaceAll("\\*\\*([^*]+)\\*\\*", "<strong>$1</strong>");
     }
 
     private String result(Map<String, Object> r) {
@@ -574,7 +745,7 @@ public class Web extends HttpServlet {
                 .append(holders.isEmpty() ? "" : "<a href=\"#tutanlar\">Belleği tutanlar</a>")
                 .append(dom.isEmpty() ? "" : "<a href=\"#siniflar\">Büyük sınıflar</a>")
                 .append(objs.isEmpty() ? "" : "<a href=\"#nesneler\">Büyük nesneler</a>")
-                .append("<a href=\"#histogram\">Histogram</a>").append(partial ? "" : "<a href=\"#notlar\">Notlar</a>").append("</nav>");
+                .append("<a href=\"#histogram\">Histogram</a>").append(partial ? "" : "<a href=\"#notlar\">Notlar</a><a href=\"#ai\">AI analizi</a>").append("</nav>");
 
         b.append("<section class=\"stats\" id=\"ozet\">")
                 .append(stat("Heap (yaklaşık)", bytes(heap))).append(stat("Nesne", count(num(s.get("objects")))))

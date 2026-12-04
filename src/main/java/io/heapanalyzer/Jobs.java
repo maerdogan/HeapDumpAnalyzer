@@ -28,10 +28,9 @@ final class Jobs {
     private static final Set<String> QUEUED = ConcurrentHashMap.newKeySet();
     private static final Set<String> STOPPED = ConcurrentHashMap.newKeySet();
 
+    /** A setting as it is now: changed online (settings.properties), else an environment variable, else the fallback. Read on every use, never cached. */
     static String setting(String name, String fallback) {
-        String v = System.getProperty(name.toLowerCase(Locale.ROOT).replace('_', '.'));
-        if (v == null || v.isBlank()) v = System.getenv(name);
-        return v == null || v.isBlank() ? fallback : v.trim();
+        return Settings.get(name, fallback);
     }
 
     /** HEAP_ANALYZER_INBOX; when it is not set, the dumps folder in the folder the JVM was started in. */

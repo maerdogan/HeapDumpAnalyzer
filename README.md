@@ -43,14 +43,30 @@ heap/build.sh
 
 ## Kurulum (tc Server)
 - **Instance:** `heap-analyzer`, port 8093: `/data/tomcats/tc-server-10.1.61/instances/heap-analyzer`
-- **Ayarlar** (`bin/setenv.sh`):
-  - `HEAP_ANALYZER_INBOX`: `.hprof` dosyalarının konduğu klasör. Bu instance'ta Tomcat kurulumunun iki üst klasöründe `dumps`: `"$(cd "$CATALINA_HOME/../.." && pwd)/dumps"`. Verilmezse JVM'in çalıştığı klasörde `dumps` açılır (`rwxr-x---`).
+- **Ayarlar** (`$CATALINA_BASE/conf/heap-analyzer/settings.properties` ya da Uygulama Ayarları sayfası):
+  - Tüm ayarlar bu dosyada durur; `setenv.sh`'ta ayar tutulmaz.
+  - Sayfadan ya da dosyadan yapılan değişiklik hemen geçerli olur; Tomcat yeniden başlatılmaz. Dosya elle düzenlenirse de bir saniye içinde okunur.
+  - Dosyanın yeri başka olacaksa `-Dheap.analyzer.settings=/yol/settings.properties` ya da `HEAP_ANALYZER_SETTINGS` verilir.
+  - Dosyada olmayan bir ayar için önce aynı adlı ortam değişkenine (ya da `-Dheap.analyzer.…` system property'sine), o da yoksa varsayılana bakılır.
+  - Yeni `HEAP_ANALYZER_INBOX` klasörü yoksa oluşturulur.
+  - `HEAP_ANALYZER_DATA` değişince eski klasördeki analizler taşınmaz.
+  - `HEAP_ANALYZER_XMX` ve `HEAP_ANALYZER_THREADS` sonraki analizden itibaren geçerlidir.
+  - `HEAP_ANALYZER_INBOX`: `.hprof` dosyalarının konduğu klasör (bu instance'ta `/data/tomcats/tc-server-10.1.61/dumps`). Verilmezse JVM'in çalıştığı klasörde `dumps` açılır (`rwxr-x---`).
   - `HEAP_ANALYZER_ROOTS`: "Sunucudan Al" sekmesinin açabildiği klasörler, `:` ile ayrılır (varsayılan gelen kutusu). root'a ait klasörler ve altları açılmaz.
   - `HEAP_ANALYZER_DUMP_DAYS`: gelen kutusundaki dump ve yarım yüklemelerin silinmeden önce kaldığı gün (varsayılan 7, 0 silmez).
   - `HEAP_ANALYZER_RESULT_DAYS`: analiz sonuçlarının saklandığı gün (varsayılan 30, 0 silmez).
   - `HEAP_ANALYZER_DATA`: analiz sonuçları (varsayılan `$CATALINA_BASE/data/heap-analyzer`).
   - `HEAP_ANALYZER_XMX`: analiz JVM'inin heap'i (varsayılan `2g`).
   - `HEAP_ANALYZER_THREADS`: paralel okuyucu sayısı (varsayılan en fazla 8).
+  - `HEAP_ANALYZER_OPENCODE`: opencode programının tam yolu (verilmezse PATH ve `~/.local/bin`).
+
+## AI analizi (opencode)
+- Uygulama Ayarları → AI: varsayılan model (`opencode models` listesinden) ve opencode yapılandırması (JSON), `conf/heap-analyzer/ai.json` (`rw-------`).
+- Yapılandırma her çalıştırmada `OPENCODE_CONFIG_CONTENT` ile verilir; eksik anahtarlar `OPENCODE_CONFIG` dosyasından ve Tomcat kullanıcısının `~/.config/opencode`'undan gelir.
+- Analiz sayfası → AI analizi: `opencode run -m <model> <soru>` arka planda çalışır; model seçimi, durdurma, ek soru.
+- Modele yalnızca analizin rakamları ve bulguları gider (özet, en çok tutan 5 sahip ve nedenleri, veri akışları/SQL'ler, büyük sınıflar/nesneler, histogram); dump gitmez.
+- Gizlilik (varsayılan açık): IP, e-posta, kart, TC kimlik no, IBAN ve parolalar maskelenir.
+- Yanıt analizin yanında `ai-opinion.json` olarak saklanır.
 
 ## Arayüz
 - **Menü:** Dump'lar, Analizler, Uygulama Ayarları.
