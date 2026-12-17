@@ -39,6 +39,43 @@ final class Ai {
 
     static String configText() { return Json.write(config()); }
 
+    private static final Pattern PASSED = Pattern.compile(
+            "PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_\\w+|TZ|TERM|TMPDIR|XDG_\\w+|OPENCODE_\\w+|\\w+_API_KEY|\\w+_BASE_URL|\\w+_API_BASE"
+            + "|ANTHROPIC_\\w+|OPENAI_\\w+|AZURE_\\w+|AWS_\\w+|GOOGLE_\\w+|GEMINI_\\w+|VERTEX_\\w+|OLLAMA_\\w+|(?i:https?_proxy|no_proxy)|SSL_CERT_\\w+|NODE_EXTRA_CA_CERTS");
+
+    /** The environment variables opencode keeps: what it needs to run and to reach a model provider, nothing of the server's own settings (passwords, keys). */
+    static boolean passedOn(String name) { return PASSED.matcher(name).matches(); }
+
+    private static final List<String> LOCKED_TOOLS = List.of("bash", "edit", "write", "patch", "read", "glob", "grep", "list", "webfetch", "websearch", "task", "todowrite", "todoread", "codesearch", "lsp");
+
+    /** The configuration with every tool switched off and denied (opencode only answers): text inside a capture or a dump cannot make it act. These keys win over the admin's. */
+    @SuppressWarnings("unchecked")
+    static String lockedConfig(String config) {
+        Map<String, Object> c;
+        try { c = Json.parse(config) instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<>(); }
+        catch (RuntimeException e) { c = new LinkedHashMap<>(); }
+        Map<String, Object> tools = new LinkedHashMap<>();
+        for (String t : LOCKED_TOOLS) tools.put(t, false);
+        c.put("tools", tools);
+        c.put("permission", new LinkedHashMap<>(Map.of("edit", "deny", "bash", "deny", "webfetch", "deny")));
+        c.remove("mcp");
+        for (String section : List.of("agent", "mode")) {
+            if (!(c.get(section) instanceof Map<?, ?> all)) continue;
+            Map<String, Object> clean = new LinkedHashMap<>();
+            all.forEach((name, v) -> {
+                if (!(v instanceof Map<?, ?> a)) return;
+                Map<String, Object> x = new LinkedHashMap<>((Map<String, Object>) a);
+                x.remove("tools"); x.remove("permission"); x.remove("mcp");
+                clean.put(String.valueOf(name), x);
+            });
+            c.put(section, clean);
+        }
+        c.put("share", "disabled");
+        c.put("autoupdate", false);
+        return Json.write(c);
+    }
+
+
     static String model() { return config().get("model") instanceof String s ? s : ""; }
 
     /** Problem with new settings as a Turkish UI text, or null. */
@@ -132,7 +169,8 @@ final class Ai {
             pb.redirectError(errFile.toFile());
             // opencode waits for the end of its input when that is an open pipe, so it gets none
             pb.redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")));
-            pb.environment().put("OPENCODE_CONFIG_CONTENT", configText());
+            pb.environment().keySet().removeIf(k -> !passedOn(k));
+            pb.environment().put("OPENCODE_CONFIG_CONTENT", lockedConfig(configText()));
             pb.directory(work.toFile());
             Process p = pb.start();
             if (id != null) PROCS.put(id, p);
